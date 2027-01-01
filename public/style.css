@@ -18,7 +18,7 @@ main { max-width: 1212px; margin: 0 auto; padding: 24px 16px 90px; outline: none
 h1 { font-size: 1.6rem; line-height: 1.25; margin: 0 0 6px; }
 h2 { font-size: 1.1rem; margin: 0 0 12px; }
 h3 { font-size: 1rem; margin: 18px 0 6px; }
-p { margin: 0 0 12px; max-width: 70ch; }
+p { margin: 0 0 12px; }
 a { color: var(--accent); }
 .muted, small { color: var(--muted); } small { font-size: .85rem; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
@@ -55,7 +55,7 @@ tr.diff td { background: var(--soft); }
 .predict { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 16px; margin-bottom: 12px; }
 .predict b { display: block; font-size: 1.45rem; line-height: 1.25; font-variant-numeric: tabular-nums; }
 .predict span { font-weight: 600; font-size: .9rem; }
-.warn { background: var(--warn-bg); color: var(--warn); border-radius: 7px; padding: 10px 12px; margin: 0 0 10px; max-width: none; }
+.warn { background: var(--warn-bg); color: var(--warn); border-radius: 7px; padding: 10px 12px; margin: 0 0 10px; }
 .error { color: var(--bad); font-weight: 600; }
 .steps { list-style: none; margin: 14px 0 0; padding: 0; }
 .steps li { display: grid; grid-template-columns: 116px minmax(0, 1fr); gap: 14px; padding: 10px 0; border-top: 1px solid var(--line); }
@@ -131,7 +131,7 @@ button.small { min-height: 36px; padding: 4px 12px; font-size: .9rem; margin-top
 .state { font-size: .82rem; color: var(--muted); font-weight: 500; }
 .pop button { margin-top: 10px; background: var(--bg); color: var(--ink); border: 0; }
 .timeline:empty { display: none; }
-.schedule .panel > p { margin: 8px 0 0; max-width: none; }
+.schedule .panel > p { margin: 8px 0 0; }
 .timeline li.ahead ~ li:last-child:not(.done) button:not(:hover):not([aria-expanded=true]) .dot { background: var(--panel); }
 .timeline li.next .state { color: var(--accent); font-weight: 700; }
 .pop form { margin-top: 10px; } .pop input { color: var(--ink); } .pop .row { gap: 8px; } .pop button { margin-top: 8px; padding: 6px 12px; }
