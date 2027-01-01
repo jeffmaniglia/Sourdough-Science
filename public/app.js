@@ -1,5 +1,5 @@
 import {
-  FLOURS, RATINGS, calculate, calibrate, defaultRecipe, targetRise, score, advise, factorValues,
+  FLOURS, RATINGS, calculate, calibrate, defaultRecipe, targetRise, score, inOven, advise, factorValues,
   bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F,
   plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges, doughStages, ovenInRange, currentStage, foldPlan, recipeFromBake,
 } from './calc.js';
@@ -108,6 +108,32 @@ function choices(label, obj, key, options, onchange) {
   return h('fieldset', null, h('legend', null, label), h('div', { className: 'choices' }, options.map(([v, t]) =>
     h('label', null, h('input', { type: 'radio', name, checked: obj[key] === v, onchange: () => { obj[key] = v; onchange?.(); } }), h('span', null, t)))));
 }
+// What each score and proofing level looks like. The pictures are public/examples/<key>-<position, from 1>.svg.
+const EXAMPLES = {
+  proofing: { note: 'Look at how the holes are spread as well as how big they are. A few huge holes in tight crumb means underproofed, not open.', levels: [
+    ['Underproofed', 'A few large tunnels surrounded by tight, dense crumb. It can feel gummy, and the loaf may have burst at the side.'],
+    ['Just right', 'Holes of different sizes spread all the way through, in a light, springy crumb and a well-risen loaf.'],
+    ['Overproofed', 'Many small holes crowded together, in a flatter loaf that barely rose in the oven. It may taste quite sour.']] },
+  crumb: { note: 'Judge it against what you were making. Whole grain and sandwich loaves are meant to have smaller holes.', levels: [
+    ['Dense and gummy', 'Hardly any holes, with a damp, sticky band along the bottom.'], ['Tight, with big gaps', 'Dense overall, with a few large holes under the crust.'],
+    ['Even but close', 'Small, regular holes. Light enough to enjoy.'], ['Open', 'A good mix of small and medium holes, all the way through.'], ['Open and airy', 'Holes of many sizes, spread evenly, with thin walls and no gummy patches.']] },
+  spring: { note: 'Oven spring is how much the loaf rises in the first part of the bake.', levels: [
+    ['Flat', 'Spread out, with cuts that never opened.'], ['Low', 'A little rise. The cuts opened slightly.'], ['Moderate', 'A rounded top, with cuts that opened partway.'],
+    ['Tall', 'A high, rounded loaf with wide open cuts.'], ['Tall, with an ear', 'Full and round, with a crisp flap lifted along the cut.']] },
+  crust: { note: 'Burnt and bitter scores low too. Stop at deep brown, before black.', levels: [
+    ['Pale and soft', 'No real color, and it bends instead of cracking.'], ['Light and patchy', 'Uneven tan, with a thin or leathery crust.'], ['Golden', 'Even color and some crispness.'],
+    ['Deep golden brown', 'Crisp, with a few blisters.'], ['Rich and blistered', 'Deep reddish brown, crackly, with small blisters all over.']] },
+};
+function showExamples(key) {
+  const { note, levels } = EXAMPLES[key], title = h('h2', { id: 'examples-title' }, `${RATINGS[key] ?? 'Proofing'} examples`);
+  const box = h('dialog', { className: 'examples', 'aria-labelledby': title.id, onclose: () => box.remove(), onclick: e => { if (e.target === box) box.close(); } }, // the box itself: outside its contents
+    h('div', null, h('div', { className: 'examples-head' }, title, h('button', { type: 'button', onclick: () => box.close() }, 'Close')),
+      h('p', { className: 'muted' }, note),
+      h('ol', { className: key === 'proofing' ? 'three' : '' }, levels.map(([name, text], i) => h('li', null, h('img', { src: `examples/${key}-${i + 1}.svg`, alt: '', width: 320, height: 220 }),
+        h('div', null, h('strong', null, RATINGS[key] ? `${i + 1}. ${name}` : name), h('p', null, text)))))));
+  document.querySelector('main').append(box); box.showModal();
+}
+const examplesLink = (key, name) => h('button', { type: 'button', className: 'link', 'aria-label': `${name} examples`, 'aria-haspopup': 'dialog', onclick: () => showExamples(key) }, 'Examples');
 const FRIDGE = { room: 'No fridge, same-day bake', cold: 'Final proof in the fridge', bulk: 'Bulk in the fridge' };
 const flourNames = Object.fromEntries(Object.entries(FLOURS).map(([k, f]) => [k, f.name]));
 const fullName = f => [f.brand, f.name].filter(Boolean).join(' ');
@@ -382,6 +408,8 @@ function bakeNotes(c) {
   if (k.convection) notes.push(open ? 'Keep the fan off while there’s steam. Moving air carries it away and sets the crust too soon.' : 'The fan setting is 25°F (14°C) lower than a conventional oven. Inside a covered pot the fan makes little difference until the lid comes off.');
   return notes.map(n => h('p', { className: 'muted' }, n));
 }
+const coolText = c => c.rye >= 50 ? 'Let the bread cool for about a day before you cut it. Mostly-rye bread stays sticky inside until then.'
+  : 'Let the bread cool for at least 1 hour, ideally 2, before you cut it. The crumb is still setting, and cutting early can make it look gummy.';
 function bakeNumbers(c) {
   const k = c.bake, open = k.vessel !== 'covered';
   return h('div', { className: 'predict' },
@@ -726,7 +754,7 @@ function bakeView(id) {
   const drawUpdate = () => {
     const now = state.recipes.find(x => x.id === r.id), list = offers();
     if (!now) return [h('p', { className: 'muted' }, 'This bake’s recipe isn’t saved. Open it in the calculator to save it.'), h('button', { onclick: () => openDraft(r) }, 'Open this recipe'), ...drawCreate(list)];
-    return [h('h3', null, `Update ${now.name}`),
+    return [h('h4', null, `Update ${now.name}`),
       ...(list.length ? [h('p', { className: 'muted' }, 'Tick what should become part of your ideal recipe. This bake keeps its own record.'),
         h('div', { className: 'ticks' }, list.map(x => h('label', null, h('input', { type: 'checkbox', checked: picked.get(x.key) ?? x.on ?? false, onchange: e => picked.set(x.key, e.target.checked) }), h('span', null, changeText(x)))))]
         : [h('p', { className: 'muted' }, 'Your recipe already matches this bake.')]),
@@ -746,7 +774,7 @@ function bakeView(id) {
     return el;
   };
   const syncStages = () => {
-    const now = timeline && currentStage(timeline);
+    const now = timeline ? currentStage(timeline) : 'review', due = key => key === now || (key === 'bake' && timeline && inOven(timeline));
     if (now !== current) {
       // Sections opened by their heading stay open as the bake moves on; one opened from the timeline does not.
       if (selected) chosen.delete(selected);
@@ -754,9 +782,10 @@ function bakeView(id) {
       selected = null; current = now;
     }
     for (const [key, { el, badge }] of Object.entries(sections)) {
-      const step = timeline?.steps.find(s => s.key === (key === 'folds' ? 'foldsEnd' : key)), typing = el.contains(document.activeElement) && document.activeElement.matches('input, select');
-      el.open = key === selected || (chosen.get(key) ?? ((key === now && !selected) || (el.open && typing)));
+      const step = timeline?.steps.find(s => s.key === (key === 'folds' ? 'foldsEnd' : key)), typing = el.contains(document.activeElement) && document.activeElement.matches('input, select, textarea');
+      el.open = key === selected || (chosen.get(key) ?? ((due(key) && !selected) || (el.open && typing)));
       el.classList.toggle('current', key === now);
+      if (key === 'review') { badge.textContent = score(b) ? scoreText(b) : key === now ? 'Next' : ''; continue; }
       badge.textContent = step?.logged ? `Logged ${clock(step.time)}` : key !== now ? '' : step?.next || key === 'mix' || timeline.steps.some(s => s.next && s.key === key) ? 'Next' : 'Now';
     }
   };
@@ -820,15 +849,17 @@ function bakeView(id) {
   const oven = { vessel: b.oven?.vessel ?? r.oven?.vessel ?? 'covered', type: (b.oven?.convection ?? r.convection) ? 'fan' : 'still' };
   const ovenField = field('Oven setting', b.actual, 'ovenF', { unit: 'temp', onchange: change, hint: 'What the dial says. Blank uses the suggestion.' });
   const baking = h('div', { 'aria-live': 'polite' }), why = h('div'), whyBox = h('details', null, h('summary', null, 'About these numbers'), why);
+  const coolNote = h('p', { className: 'warn' });
   const drawBaking = () => {
     const m = asMade(b), now = calculate(m), plan = c.bake, set = b.actual.ovenF;
+    coolNote.textContent = coolText(now);
     if (now.errors.length) return baking.replaceChildren();
     const k = now.bake, suggested = calculate({ ...m, oven: { ...m.oven, setF: null } }).bake;
     ovenField.querySelector('input').placeholder = ovenTemp(suggested.ovenF).replace(/\D+$/, '');
     const moved = plan && (k.low !== plan.low || k.high !== plan.high || k.ovenF !== plan.ovenF || k.vessel !== plan.vessel || k.convection !== plan.convection);
     baking.replaceChildren(...[set != null && !ovenInRange(set) && h('p', { className: 'error' }, `Enter an oven setting between ${ovenTemp(300)} and ${ovenTemp(1000)}. Until then, this uses the suggested setting.`),
       moved && h('p', { className: 'muted' }, `Changed for this bake. The recipe’s plan was ${ovenTemp(plan.ovenF)} for ${plan.low}–${plan.high} min in total.`), bakeNumbers(now),
-      h('p', null, `Preheat the oven with the ${k.vessel === 'covered' ? 'pot' : 'stone'} inside. The loaf is done when it’s deep brown and ${inside(k)} in the middle.`)].filter(Boolean));
+      h('p', null, `Preheat the oven with the ${k.vessel === 'covered' ? 'pot' : 'stone'} inside. The loaf is done when it’s deep brown and ${inside(k)} in the middle.`), h('p', { className: 'warn' }, coolText(now))].filter(Boolean));
     why.replaceChildren(...bakeNotes(now), h('p', { className: 'muted' }, 'Bake times are estimates for one loaf. Start checking 5 min early.'));
   };
   const ovenChange = () => { b.oven = { vessel: oven.vessel, convection: oven.type === 'fan' }; change(); };
@@ -852,7 +883,7 @@ function bakeView(id) {
         coldBulk && h('tr', null, h('td', null, 'Rise going into the fridge'), h('td', null, b.predicted.fridgeRise == null ? '–' : `${b.predicted.fridgeRise}%`), h('td', null, b.actual.fridgeRisePct ? `${num(b.actual.fridgeRisePct)}%` : '–')),
         h('tr', null, h('td', null, coldBulk ? 'Rise at end of bulk' : 'Rise'), h('td', null, `${b.predicted.rise}%`), h('td', null, b.actual.risePct ? `${num(b.actual.risePct)}%` : '–')))));
     const { tips: t } = advise(b);
-    tips.replaceChildren(h('h2', null, 'Next time'),
+    tips.replaceChildren(h('h3', null, 'Next time'),
       ...(t.length ? t.map(x => h('p', null, typeof x === 'string' ? x : `The dough was ${temp(x.measured)}, not the planned ${temp(x.planned)}. Plan the next bake with the measured temperature.`))
         : [h('p', { className: 'muted' }, 'Choose how proofed the crumb looks to get a suggestion.')]),
       ...drawUpdate());
@@ -879,23 +910,11 @@ function bakeView(id) {
         field('Inside the loaf', b.actual, 'internalF', { unit: 'temp', onchange: change }),
         field('Baked weight', b.actual, 'bakedWeight', { unit: 'g per loaf', onchange: change })),
       h('p', null), baking, whyBox)));
-  drawResult();
 
-  return [
-    h('div', { className: 'top' }, h('div', null, h('a', { href: '#/bakes' }, 'All bakes'), title, saved),
-      h('button', { className: 'danger', onclick: attempt(async () => {
-        if (!confirm('Delete this bake and its photos?')) return;
-        clearTimeout(timer); timer = null; await api('DELETE', `bakes/${b.id}`); state.bakes = state.bakes.filter(x => x !== b); location.hash = '#/bakes';
-      }) }, 'Delete bake')),
-    h('section', { className: 'panel' }, h('div', { className: 'fields wide' },
-      field('Bake name', b, 'name', { type: 'text', placeholder: r.name || 'Untitled recipe', hint: recipeName(b) ? `Recipe: ${recipeName(b)}. Leave blank to use its name.` : null, onchange: () => { title.textContent = bakeName(b); change(); } }),
-      field('Bake date', b, 'date', { type: 'date', required: true, onchange: v => { if (!v) b.date = localInput(Date.now()).slice(0, 10); change(); } }))),
-    schedule,
-    h('p', { className: 'muted' }, 'The next step’s section opens by itself. Select any section, or its point on the timeline, to open it. Under Used, anything left blank counts as planned.'), usedError,
-    stages,
+  stages.append(stage('review', '6. The verdict', 
     h('div', { className: 'split' },
       h('div', null,
-        h('section', { className: 'panel' }, h('h2', null, 'Measurements'),
+        h('section', { className: 'panel' }, h('h3', null, 'Measurements'),
           h('div', { className: 'fields' },
             field('Room temperature', b.actual, 'roomTempF', { unit: 'temp', onchange: change, hint: `Planned ${temp(r.roomTempF)}` }),
             field('Dough temperature', b.actual, 'doughTempF', { unit: 'temp', onchange: change, hint: `Average during bulk${coldBulk ? ', before the fridge' : ''}. Planned ${temp(planned)}.` }),
@@ -912,18 +931,32 @@ function bakeView(id) {
             h('p', { className: 'muted' }, `Planned at ${temp(planned)}${r.altitudeFt ? `, ${height(r.altitudeFt)} altitude` : ''}. ${FRIDGE[r.proof]}.`),
             b.starter && h('p', { className: 'muted' }, `Starter: ${b.starter.name}${b.starter.since ? `, ${age(b.starter.since, b.date)} old at this bake` : ''}`)))),
       h('div', null,
-        h('section', { className: 'panel' }, h('h2', null, 'How it turned out'),
-          choices('Proofing, judged from the crumb', b, 'proofing', Object.entries(PROOFING), change),
-          Object.entries(RATINGS).map(([k, t]) => choices(`${t} (5 is best)`, b.ratings, k, [1, 2, 3, 4, 5].map(n => [n, n]), change)),
+        h('section', { className: 'panel' }, h('h3', null, 'How it turned out'), coolNote,
+          choices(['Proofing, judged from the crumb', examplesLink('proofing', 'Proofing')], b, 'proofing', Object.entries(PROOFING), change),
+          Object.entries(RATINGS).map(([k, t]) => choices([`${t} (5 is best)`, EXAMPLES[k] && examplesLink(k, t)], b.ratings, k, [1, 2, 3, 4, 5].map(n => [n, n]), change)),
           field('What worked', b, 'worked', { type: 'textarea', onchange: change }), h('p', null),
           field('What didn’t', b, 'didnt', { type: 'textarea', onchange: change }), h('p', null),
           field('Change next time', b, 'next', { type: 'textarea', onchange: change })),
         tips,
-        h('section', { className: 'panel' }, h('h2', null, 'Photos'), photos,
+        h('section', { className: 'panel' }, h('h3', null, 'Photos'), photos,
           h('label', null, 'Add photos', h('input', { type: 'file', accept: 'image/*', multiple: true, onchange: attempt(async e => {
             const input = e.target;
             try { for (const f of [...input.files]) { say('Adding photo…', true); b.photos.push((await api('POST', `bakes/${b.id}/photos`, await shrink(f), true)).id); drawPhotos(); } say('Photos added.'); } finally { input.value = ''; }
-          }) }))))),
+          }) })))))));
+  drawResult();
+
+  return [
+    h('div', { className: 'top' }, h('div', null, h('a', { href: '#/bakes' }, 'All bakes'), title, saved),
+      h('button', { className: 'danger', onclick: attempt(async () => {
+        if (!confirm('Delete this bake and its photos?')) return;
+        clearTimeout(timer); timer = null; await api('DELETE', `bakes/${b.id}`); state.bakes = state.bakes.filter(x => x !== b); location.hash = '#/bakes';
+      }) }, 'Delete bake')),
+    h('section', { className: 'panel' }, h('div', { className: 'fields wide' },
+      field('Bake name', b, 'name', { type: 'text', placeholder: r.name || 'Untitled recipe', hint: recipeName(b) ? `Recipe: ${recipeName(b)}. Leave blank to use its name.` : null, onchange: () => { title.textContent = bakeName(b); change(); } }),
+      field('Bake date', b, 'date', { type: 'date', required: true, onchange: v => { if (!v) b.date = localInput(Date.now()).slice(0, 10); change(); } }))),
+    schedule,
+    h('p', { className: 'muted' }, 'The next step’s section opens by itself, and The verdict opens once you log the bake. Select any section, or its point on the timeline, to open it. Under Used, anything left blank counts as planned.'), usedError,
+    stages,
   ];
 }
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages, currentStage, foldPlan, recipeFromBake, levainActual } from '../public/calc.js';
+import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages, currentStage, inOven, foldPlan, recipeFromBake, levainActual } from '../public/calc.js';
 import { BRANDS } from '../public/brands.js';
 
 const near = (a, b, tol = 0.01) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`);
@@ -102,8 +102,10 @@ test('the section that opens follows the next step that isn’t logged', () => {
   assert.equal(at({ fed: 0, mixed: 8 }, 8.2, { folds: { count: 0, everyMin: 30 } }), null);
   assert.equal(at({ mixed: 8, bulkEnd: 16 }, 16), null);
   assert.equal(at({ mixed: 8, bulkEnd: 16, proof: 17 }, 18), 'bake');
-  assert.equal(at({ mixed: 8, proof: 17, baked: 31 }, 31.5), 'bake'); // in the oven
-  assert.equal(at({ mixed: 8, proof: 17, baked: 31 }, 40), null);
+  assert.equal(at({ mixed: 8, proof: 17, baked: 31 }, 31.5), 'review');
+  assert.equal(at({ mixed: 8, proof: 17, baked: 31 }, 40), 'review');
+  const oven = (times, h) => inOven(bakeTimeline({ recipe: recipe({}), date: '2026-12-31', planStart: iso(0), times, actual: {} }, undefined, t0 + h * H), t0 + h * H);
+  assert.deepEqual([oven({ mixed: iso(8), baked: iso(31) }, 31.5), oven({ mixed: iso(8), baked: iso(31) }, 34), oven({ mixed: iso(8) }, 31.5)], [true, false, false]);
   assert.equal(at({ fed: 0 }, 1, { flours: [{ type: 'rye', pct: 100, protein: 9 }] }), 'mix');
 });
 
