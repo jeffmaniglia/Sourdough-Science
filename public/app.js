@@ -1,7 +1,7 @@
 import {
   FLOURS, RATINGS, calculate, calibrate, defaultRecipe, targetRise, score, advise, factorValues,
   bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F,
-  plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges, doughStages, ovenInRange, currentStage,
+  plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges, doughStages, ovenInRange, currentStage, foldPlan,
 } from './calc.js';
 
 import { BRANDS } from './brands.js';
@@ -284,7 +284,7 @@ function calculatorView() {
   drawFridge();
   lossField.hidden = r.weightMode !== 'baked';
 
-  r.saltAt ??= 'autolyse'; r.knead ??= 'hand'; r.oven ??= { tempF: null, vessel: 'covered' };
+  r.saltAt ??= 'autolyse'; r.knead ??= 'hand'; r.folds ??= { count: 4, everyMin: 30 }; r.oven ??= { tempF: null, vessel: 'covered' };
   const alt = state.settings.altitudeFt, place = { alt: alt == null ? null : celsius() ? Math.round(alt * 0.3048) : alt, oven: state.settings.convection ? 'fan' : 'still' };
   const starterPick = { id: state.starters.some(s => s.id === r.starterId) ? r.starterId : '' };
   const plan = { by: r.goals ? 'times' : 'amounts' };
@@ -313,7 +313,7 @@ function calculatorView() {
         field('Salt', r, 'salt', { unit: '%', min: 0, onchange: update, hint: 'Of all flour. Suggested 1.8–2.2.' })]),
       h('p', null), h('div', { className: 'fields wide' },
         select('Add the salt', r, 'saltAt', { autolyse: 'In the autolyse', mix: 'With the levain, using 5% of the water' }, update),
-        select('Knead', r, 'knead', KNEAD, update)),
+        select('Knead', r, 'knead', KNEAD, update), foldFields(r.folds, update)),
       h('h3', null, 'Flour'), flourRows,
       h('div', { className: 'row' },
         h('button', { type: 'button', onclick: () => { r.flours.push({ type: 'ww', pct: 0, weight: null, protein: FLOURS.ww.protein }); drawFlours(); update(); } }, 'Add flour'),
@@ -393,9 +393,23 @@ function bakeNumbers(c) {
 }
 const bakeDetails = c => [bakeNumbers(c), ...bakeNotes(c), h('small', null, 'Bake times are estimates for one loaf. Start checking 5 min early, and log what worked.')];
 
+const foldText = f => !f.count ? 'None' : f.count === 1 ? `1 set, ${f.everyMin} min after kneading` : `${f.count} sets, ${f.everyMin} min apart`;
+const FOLDS = { '4x30': '4 sets, every 30 min (2 h)', '3x30': '3 sets, every 30 min (1½ h)', '6x30': '6 sets, every 30 min (3 h)', '4x45': '4 sets, every 45 min (3 h)', '2x60': '2 sets, 1 h apart (2 h)', '0x30': 'No folds', own: 'Something else' };
+/** Menu of common folding schedules, with boxes for any other. f: {count, everyMin}, changed in place. */
+function foldFields(f, onchange) {
+  const key = `${f.count}x${f.everyMin}`, pick = { v: f.count === 0 ? '0x30' : FOLDS[key] ? key : 'own' }, own = h('div', { className: 'fields' });
+  const draw = () => { own.hidden = pick.v !== 'own'; own.replaceChildren(field('Sets', f, 'count', { min: 0, max: 12, step: 1, onchange, hint: 'Up to 12' }), field('Time between', f, 'everyMin', { unit: 'min', min: 5, max: 180, onchange, hint: '5–180. Also the wait before the first.' })); };
+  draw();
+  return h('div', { className: 'folding' }, select('Stretch and fold', pick, 'v', FOLDS, v => { if (v !== 'own') [f.count, f.everyMin] = v.split('x').map(Number); draw(); onchange(); },
+    'Suggested: 4 sets for most dough, 2 or 3 for stiff or machine-kneaded dough, and up to 6 for very wet dough.'), own);
+}
 const KNEAD = { hand: 'By hand', mixer: 'In a stand mixer' };
+const coverText = r => { const f = foldPlan(r); return f.count ? `Then cover it. The first stretch and fold is ${f.everyMin} min later.` : 'Then cover it and leave it to bulk ferment.'; };
+/** Finishing the dough once everything is in. Mostly-rye dough has too little gluten to knead. */
+const finishText = (c, r) => c.rye >= 50 ? coverText(r) : kneadText(r);
+const mixTitle = c => c.rye >= 50 ? 'Mix dough' : 'Mix and knead dough';
 function kneadText(r) {
-  const wet = r.hydration >= 78, cover = 'Then cover it and leave it to bulk ferment.';
+  const wet = r.hydration >= 78, cover = coverText(r);
   if (r.knead === 'mixer') return `Use the dough hook on low (speed 2 at most) for ${wet ? '6–9' : '4–6'} min, until the dough is smooth and ${wet ? 'starts to cling to the hook, even if it still sticks to the bottom of the bowl' : 'pulls away from the sides of the bowl'}. The mixer warms the dough, so check its temperature when you stop. ${cover}`;
   return wet ? `This dough is too wet to knead on a dry counter. Slap and fold it, or scoop and stretch it in the bowl, for 5–10 min until it’s smooth and holds together. ${cover}`
     : `Knead for 5–10 min, until it’s smooth and stretches without tearing easily. ${cover}`;
@@ -423,16 +437,16 @@ function stagePanels(c, r) {
     h('section', { className: 'panel' }, h('h2', null, '3. Dough mix'),
       table(mix.items, 'Total dough', mix.total), !autolyse && water,
       h('p', null, autolyse ? `When the levain peaks, work it into the autolysed dough${keptBack(c) ? ', with the salt dissolved in the water you kept back' : ''}.` : 'When the levain peaks, mix everything together.',
-        mixins && autolyse && ' Work in the mix-ins last.', ' Count bulk time from now.')),
+        mixins && autolyse && ' Work in the mix-ins last.'), h('p', null, finishText(c, r), ' Count bulk time from when you finish.')),
   ];
 }
 const stepText = (c, r) => ({
   levain: r.levain.ratio === 0 ? ['Get your starter to its peak', `You need ${grams(c.levain.weight)}.`] : ['Feed the levain', `Mix ${grams(c.levain.seed)} starter, ${grams(c.levain.feedFlour)} ${c.levain.flourName} and ${grams(c.levain.feedWater)} water. Keep at ${temp(c.tempF)}.`],
   autolyse: ['Start the autolyse', c.autolyseMin ? `Mix ${listed(doughStages(c).autolyse.items)}. ${keptBack(c) ? `Keep back ${grams(c.reserve)} water and the salt. ` : ''}Rest ${c.autolyseMin} min.` : ''],
-  mix: ['Mix the dough', c.autolyseMin ? `When the levain peaks, work ${grams(c.levain.weight)} of it into the dough${keptBack(c) ? `, with ${grams(c.salt)} salt dissolved in the ${grams(c.reserve)} water you kept back` : ''}.${c.mixins.length ? ` Then work in ${listed(c.mixins.map(m => ({ key: 'mixin', name: m.name || 'mix-in', weight: m.weight })))}.` : ''} Count bulk time from now.`
-    : `When the levain peaks, mix ${listed(doughStages(c).mix.items)}. Count bulk time from now.`],
-  knead: ['Knead the dough', kneadText(r)],
-  folds: ['Stretch and fold', 'Every 30 min, 3 or 4 sets. Then leave the dough alone.'],
+  mix: [mixTitle(c), (c.autolyseMin ? `When the levain peaks, work ${grams(c.levain.weight)} of it into the dough${keptBack(c) ? `, with ${grams(c.salt)} salt dissolved in the ${grams(c.reserve)} water you kept back` : ''}.${c.mixins.length ? ` Then work in ${listed(c.mixins.map(m => ({ key: 'mixin', name: m.name || 'mix-in', weight: m.weight })))}.` : ''}`
+    : `When the levain peaks, mix ${listed(doughStages(c).mix.items)}.`) + ` ${finishText(c, r)} Log this step once the dough is covered, because bulk counts from then.`],
+  folds: ['Stretch and fold', `This is the first of ${c.folds.count} sets, ${c.folds.everyMin} min apart. Stretch each side of the dough up and fold it over the middle.`],
+  foldsEnd: [c.folds.count > 1 ? 'Last fold' : 'Stretch and fold', `${c.folds.count > 1 ? `Set ${c.folds.count} of ${c.folds.count}` : 'The only set'}, about ${dur(c.folds.endH)} after ${c.rye >= 50 ? 'mixing' : 'kneading'}. Log when you do it, then leave the dough alone for the rest of bulk.`],
   fridge: ['Put the dough in the fridge', `At about ${c.fridgeRise}% rise. It keeps rising for about 4 h as it cools, to around ${c.rise}%. Leave it ${num(c.fridgeHours)} h.`],
   shape: r.proof === 'bulk' ? ['Take out and pre-shape', `It should be near ${c.rise}% rise. If it’s well short, let it warm up and rise first. Rest 30 min, then shape.`] : ['End bulk and pre-shape', `Look for about ${c.rise}% rise. Trust the rise over the clock. Rest 30 min, then shape.`],
   proof: r.proof === 'cold' ? ['Refrigerate', `${num(c.fridgeHours)} h at 39°F (4°C).`] : ['Final proof', `About ${dur(c.roomProof)} at ${temp(c.tempF)}. Ready when a floured fingertip leaves a slow-filling dent.`],
@@ -468,7 +482,7 @@ let openPop = null;
 addEventListener('pointerdown', e => { if (openPop && !openPop.panel.contains(e.target)) openPop.close(); });
 
 // --- Schedule timeline ------------------------------------------------------
-const SHORT = { peak: 'Levain peaks', levain: 'Feed levain', autolyse: 'Autolyse', mix: 'Mix dough', knead: 'Knead', folds: 'Stretch and fold', fridge: 'Into fridge', shape: 'Shape', proof: 'Final proof', bake: 'Bake' };
+const SHORT = { peak: 'Levain peaks', levain: 'Feed levain', autolyse: 'Autolyse', mix: 'Mix and knead dough', folds: 'Stretch and fold', foldsEnd: 'Last fold', fridge: 'Into fridge', shape: 'Shape', proof: 'Final proof', bake: 'Bake' };
 const wait = hrs => hrs < 1 ? `${Math.round(hrs * 60)} min` : `${rough(hrs)} h`;
 
 const mixOffset = c => c.steps.find(s => s.key === 'mix').at;
@@ -521,7 +535,7 @@ function timelinePanel(head) {
         onpointerleave: closeSoon,
         onfocus: () => { if (btn.matches(':focus-visible')) show(btn, s); },
         onclick: e => { if (open === btn && pinned) return close(); s.pick?.(); show(btn, s); pinned = true; if (!e.detail) pop.querySelector('input')?.focus(); }, // detail 0: opened from the keyboard
-      }, h('span', { className: 'dot' }), h('strong', null, s.cold && s.key === 'proof' ? 'Refrigerate' : SHORT[s.key]), h('time', null, s.unset ? 'No time yet' : clock(s.time)), s.state && h('span', { className: 'state' }, s.state));
+      }, h('span', { className: 'dot' }), h('strong', null, s.label ?? (s.cold && s.key === 'proof' ? 'Refrigerate' : SHORT[s.key])), h('time', null, s.unset ? 'No time yet' : clock(s.time)), s.state && h('span', { className: 'state' }, s.state));
       const next = steps[i + 1];
       return h('li', { className: [s.cold && 'cold', s.done && 'done', s.wrong && 'wrong', s.next && 'next', next && 'done' in s && !next.done && 'ahead'].filter(Boolean).join(' ') }, next && !s.unset && next.time > s.time && h('span', { className: 'wait' }, wait((next.time - s.time) / 36e5) + (s.cold ? ' chill' : '')), btn);
     }));
@@ -536,12 +550,12 @@ function schedulePanel(r) {
   if (c.errors.length) return [];
   const from = { v: startFrom ?? (r.mode === 'weights' ? 'mix' : 'feed') };
   const { panel, draw: drawSteps } = timelinePanel([h('h2', null, 'Schedule'),
-      select('Start from when', from, 'v', { feed: 'I feed the levain', mix: 'the levain goes into the dough' }, v => { startFrom = v; draw(); }),
+      select('Start from when', from, 'v', { feed: 'I feed the levain', mix: 'the dough is mixed and kneaded' }, v => { startFrom = v; draw(); }),
       h('label', null, 'At', h('input', { type: 'datetime-local', value: localInput(startAt ?? Date.now()), oninput: e => { startAt = e.target.value || null; draw(); } }))]);
   function draw() {
     const text = stepText(c, r), mixed = from.v === 'mix', t0 = feedTime(c, from.v);
-    if (mixed) text.mix = ['Levain goes into the dough', 'Count bulk time from now.'];
-    drawSteps(c.steps.filter(s => !mixed || s.at >= mixOffset(c)).map(s => ({ key: s.key, time: t0 + s.at * 36e5, title: text[s.key][0], info: text[s.key][1], cold: isCold(s.key, r) })));
+    if (mixed) text.mix = [mixTitle(c), 'Count bulk time from when you finish.'];
+    drawSteps(c.steps.filter(s => !mixed || s.at >= mixOffset(c)).map(s => ({ key: s.key, time: t0 + s.at * 36e5, label: s.key === 'mix' ? mixTitle(c) : null, title: text[s.key][0], info: text[s.key][1], cold: isCold(s.key, r) })));
   }
   draw();
   return [panel];
@@ -636,7 +650,7 @@ function bakeView(id) {
   const drawStages = () => {
     const m = asMade(b), now = calculate(m);
     for (const el of [levainNote, restNote, mixNote, waterNote]) el.replaceChildren();
-    for (const { gist } of Object.values(sections)) gist.textContent = '';
+    for (const k of ['levain', 'autolyse', 'mix', 'bake']) if (sections[k]) sections[k].gist.textContent = '';
     if (now.errors.length) return;
     const L = now.levain, { autolyse, mix } = doughStages(now), warm = now.waterTempF != null ? `Use water at ${temp(now.waterTempF)}. ` : '', back = keptBack(now);
     const built = ['seed', 'feedFlour', 'feedWater'].map(k => used.weights[k] ?? p.weights[k]), build = built.some(x => x != null) ? built.reduce((x, y) => x + (y ?? 0), 0) : L.build;
@@ -644,7 +658,7 @@ function bakeView(id) {
     if (back) waterNote.append(`${grams(now.water - now.reserve)} now, ${grams(now.reserve)} kept back`);
     if (rests) restNote.append(h('strong', null, autolyse ? `Mix ${grams(autolyse.total)}, then rest ${now.autolyseMin} min.` : 'No rest needed.'), ` ${warm}${back ? 'Keep back the salt too.' : ''}`);
     else restNote.append('Skip it. Mostly-rye dough has little gluten to develop.');
-    mixNote.append(h('strong', null, `Makes ${grams(mix.total)} of dough.`), ` ${rests ? '' : warm}When the levain peaks, ${!autolyse ? 'mix everything together' : `work it into the autolysed dough${back ? ', with the salt dissolved in the water you kept back' : ''}`}.${now.mixins.length ? ' Add mix-ins last.' : ''} Bulk starts now.`);
+    mixNote.append(h('strong', null, `Makes ${grams(mix.total)} of dough.`), ` ${rests ? '' : warm}When the levain peaks, ${!autolyse ? 'mix everything together' : `work it into the autolysed dough${back ? ', with the salt dissolved in the water you kept back' : ''}`}.${now.mixins.length ? ' Add mix-ins last.' : ''}`, h('br'), h('br'), `${finishText(now, m)} Log this step once the dough is covered, because bulk counts from then.`);
     if (!sections.bake) return;
     sections.levain.gist.textContent = grams(build);
     sections.autolyse.gist.textContent = rests && autolyse ? `${grams(autolyse.total)}, rest ${now.autolyseMin} min` : 'Skip';
@@ -706,24 +720,39 @@ function bakeView(id) {
     const now = timeline && currentStage(timeline);
     if (now !== current) { chosen.clear(); current = now; }
     for (const [key, { el, badge }] of Object.entries(sections)) {
-      const step = timeline?.steps.find(s => s.key === key), typing = el.contains(document.activeElement) && document.activeElement.matches('input, select');
+      const step = timeline?.steps.find(s => s.key === (key === 'folds' ? 'foldsEnd' : key)), typing = el.contains(document.activeElement) && document.activeElement.matches('input, select');
       el.open = chosen.get(key) ?? (key === now || (el.open && typing));
       el.classList.toggle('current', key === now);
-      badge.textContent = step?.logged ? `Logged ${clock(step.time)}` : key !== now ? '' : step?.next || key === 'mix' ? 'Next' : 'Now';
+      badge.textContent = step?.logged ? `Logged ${clock(step.time)}` : key !== now ? '' : step?.next || key === 'mix' || timeline.steps.some(s => s.next && s.key === key) ? 'Next' : 'Now';
     }
+  };
+  // Folding for this bake only, and the time it finished.
+  const folding = (({ count, everyMin }) => ({ count, everyMin }))(foldPlan(asMade(b))), foldNote = h('div'), setLastFold = v => { b.times.foldsEnd = v; change(); };
+  const lastFold = h('input', { type: 'datetime-local', onchange: e => setLastFold(e.target.value ? new Date(e.target.value).toISOString() : null) });
+  const lastFoldBox = h('div', { className: 'last-fold' }, h('label', null, 'Time of the last fold', lastFold), h('button', { type: 'button', onclick: () => setLastFold(new Date().toISOString()) }, 'Now'));
+  const drawFolds = () => {
+    const f = timeline?.plan.folds, step = k => timeline.steps.find(s => s.key === k);
+    if (sections.folds) sections.folds.gist.textContent = f ? foldText(f) : '';
+    lastFoldBox.hidden = !f?.count;
+    if (document.activeElement !== lastFold) lastFold.value = b.times.foldsEnd ? localInput(b.times.foldsEnd) : '';
+    if (!f?.count) return foldNote.replaceChildren(f ? h('p', null, 'No folds for this bake. Leave the dough alone until the end of bulk.') : '');
+    const end = step('foldsEnd').time, start = f.count > 1 ? step('folds').time : end, hm = t => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    foldNote.replaceChildren(...[h('p', null, h('strong', null, f.count > 1 ? `${f.count} sets in the first ${dur(f.endH)} of bulk.` : `One set, ${dur(f.endH)} into bulk.`), ' Then leave the dough alone.'),
+      !timeline.unanchored && h('ol', { className: 'fold-times' }, Array.from({ length: f.count }, (_, i) => h('li', null, h('span', null, `Set ${i + 1}`), h('time', null, hm(f.count > 1 ? start + (end - start) * i / (f.count - 1) : end))))),
+      !timeline.live.folds.fits && h('p', { className: 'warn' }, 'These folds would run past the end of bulk. Use fewer sets, or do them closer together.')].filter(Boolean));
   };
   const drawPlan = () => {
     const tl = bakeTimeline(b, b.predicted.cal ?? learn(state.bakes.filter(x => x !== b), r.starterId));
-    timeline = tl; syncStages();
+    timeline = tl; syncStages(); drawFolds();
     if (!tl) { plan.draw([]); planNote.textContent = 'This bake’s recipe can’t be calculated, so there is no timeline.'; return; }
     const m = asMade(b), before = { ...stepText(tl.plan, m), peak: ['Levain peaks', 'It should be domed, bubbly and just about to fall. Logging this teaches the calculator your levain’s speed.'] }, after = stepText(tl.live, m);
     plan.draw(tl.steps.map(s => {
       const [title, info] = (['levain', 'autolyse', 'peak', 'mix'].includes(s.key) ? before : after)[s.key], field = STEP_TIME[s.key];
-      return { ...s, title, info, unset: tl.unanchored, cold: isCold(s.key, r), note: s.logged ? 'Logged' : 'Estimated',
+      return { ...s, label: s.key === 'mix' ? mixTitle(tl.plan) : null, title, info, unset: tl.unanchored, cold: isCold(s.key, r), note: s.logged ? 'Logged' : 'Estimated',
         wrong: tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]),
         state: tl.unanchored ? '' : tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]) ? 'Check time' : s.logged ? 'Logged' : s.next ? 'Next' : s.done ? '' : 'Estimated',
-        pick: sections[s.key] && (() => { chosen.set(s.key, true); syncStages(); }),
-        edit: v => { b.times[field] = v; change(); } };
+        pick: sections[s.key === 'foldsEnd' ? 'folds' : s.key] && (() => { chosen.set(s.key === 'foldsEnd' ? 'folds' : s.key, true); syncStages(); }),
+        edit: v => { b.times[field] = v; if (s.key === 'mix') delete b.times.knead; change(); } };
     }));
     planNote.replaceChildren(...(tl.outOfOrder ? orderNote(tl) : [note(tl)]));
     planNote.className = tl.outOfOrder ? 'error' : 'muted';
@@ -781,7 +810,8 @@ function bakeView(id) {
     stage('levain', '1. Levain', ingredients(levainRows), h('div', null, levainNote)),
     stage('autolyse', '2. Autolyse', ingredients(restRows), h('div', null, restNote, rests && flourBox)),
     stage('mix', '3. Dough mix', ingredients(mixRows), h('div', null, mixNote, !rests && flourBox, h('button', { type: 'button', className: 'small', onclick: () => { used.mixins.push({ name: '', weight: null }); drawUsed(); mixRows.lastChild.querySelector('input').focus(); } }, 'Add mix-in'))),
-    stage('bake', '4. Bake', h('div', { className: 'whole' },
+    stage('folds', '4. Stretch and fold', h('div', null, foldNote, lastFoldBox), h('div', null, foldFields(folding, () => { b.folds = { ...folding }; change(); }), h('p', null), h('small', null, 'This changes this bake only, not your recipe.'))),
+    stage('bake', '5. Bake', h('div', { className: 'whole' },
       h('div', { className: 'fields' }, ovenField,
         select('Baked', oven, 'vessel', { covered: 'In a covered pot', open: 'On a stone with steam' }, ovenChange),
         select('Oven', oven, 'type', { still: 'Conventional', fan: 'Convection (fan)' }, ovenChange, 'These change this bake only, not your recipe'),
@@ -817,7 +847,7 @@ function bakeView(id) {
             b.actual.proofH != null && field('Final proof', b.actual, 'proofH', { unit: 'h', onchange: change }),
           ),
           h('h3', null, 'Predicted and actual'), result,
-          h('small', null, coldBulk ? 'To teach the calculator your starter’s speed, log Mix dough and Into fridge on the timeline, plus the dough’s temperature and its rise going into the fridge.' : 'To teach the calculator your starter’s speed, log Mix dough and Shape on the timeline, plus dough temperature and rise.'),
+          h('small', null, coldBulk ? 'To teach the calculator your starter’s speed, log Mix and knead dough and Into fridge on the timeline, plus the dough’s temperature and its rise going into the fridge.' : 'To teach the calculator your starter’s speed, log Mix and knead dough and Shape on the timeline, plus dough temperature and rise.'),
           h('details', null, h('summary', null, 'Planned and actual dough'), made,
             h('p', { className: 'muted' }, `Planned at ${temp(planned)}${r.altitudeFt ? `, ${height(r.altitudeFt)} altitude` : ''}. ${FRIDGE[r.proof]}.`),
             b.starter && h('p', { className: 'muted' }, `Starter: ${b.starter.name}${b.starter.since ? `, ${age(b.starter.since, b.date)} old at this bake` : ''}`)))),

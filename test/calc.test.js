@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages, currentStage } from '../public/calc.js';
+import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages, currentStage, foldPlan } from '../public/calc.js';
 import { BRANDS } from '../public/brands.js';
 
 const near = (a, b, tol = 0.01) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`);
@@ -96,12 +96,33 @@ test('the section that opens follows the next step that isn’t logged', () => {
   assert.equal(at({ fed: 0 }, 9), 'mix');
   assert.equal(at({ fed: 0, autolyse: 6 }, 6.1), 'mix'); // without waiting for the peak to be logged
   assert.equal(at({ fed: 0, autolyse: 6, peaked: 7 }, 7), 'mix');
-  assert.equal(at({ fed: 0, mixed: 8 }, 8.01), null); // kneading and bulk have no ingredients
+  assert.equal(at({ fed: 0, mixed: 8 }, 8.01), 'folds');
+  assert.equal(at({ fed: 0, mixed: 8 }, 8.2), 'folds'); assert.equal(at({ fed: 0, mixed: 8 }, 12), 'folds'); // until the last one is logged
+  assert.equal(at({ fed: 0, mixed: 8, foldsEnd: 10 }, 10), null);
+  assert.equal(at({ fed: 0, mixed: 8 }, 8.2, { folds: { count: 0, everyMin: 30 } }), null);
   assert.equal(at({ mixed: 8, bulkEnd: 16 }, 16), null);
   assert.equal(at({ mixed: 8, bulkEnd: 16, proof: 17 }, 18), 'bake');
   assert.equal(at({ mixed: 8, proof: 17, baked: 31 }, 31.5), 'bake'); // in the oven
   assert.equal(at({ mixed: 8, proof: 17, baked: 31 }, 40), null);
   assert.equal(at({ fed: 0 }, 1, { flours: [{ type: 'rye', pct: 100, protein: 9 }] }), 'mix');
+});
+
+test('folding takes the first two hours of bulk unless changed, on the recipe or on one bake', () => {
+  const at = (r, k) => { const c = calculate(recipe(r)), s = x => c.steps.find(y => y.key === x)?.at; return s(k) == null ? null : +(s(k) - s('mix')).toFixed(6); };
+  assert.deepEqual([at({}, 'folds'), at({}, 'foldsEnd')], [0.5, 2]); assert.deepEqual([at({ folds: undefined }, 'folds'), at({ folds: undefined }, 'foldsEnd')], [0.5, 2]);
+  assert.deepEqual([at({ folds: { count: 3, everyMin: 45 } }, 'folds'), at({ folds: { count: 3, everyMin: 45 } }, 'foldsEnd')], [0.75, 2.25]);
+  assert.deepEqual([at({ folds: { count: 1, everyMin: 60 } }, 'folds'), at({ folds: { count: 1, everyMin: 60 } }, 'foldsEnd')], [null, 1]);
+  assert.equal(at({ folds: { count: 0, everyMin: 30 } }, 'foldsEnd'), null);
+  for (const folds of [{ count: null, everyMin: 30 }, { count: 2.5, everyMin: 30 }, { count: 4, everyMin: null }, { count: 99, everyMin: 1 }]) assert.equal(foldPlan({ folds }).endH, 2);
+  const long = calculate(recipe({ folds: { count: 12, everyMin: 60 } })); assert.ok(!long.folds.fits && long.warnings.some(w => w.startsWith('Stretching')));
+  assert.ok(long.steps.every((s, i) => !i || s.at >= long.steps[i - 1].at)); assert.ok(calculate(recipe()).folds.fits);
+
+  const plan = recipe(), before = JSON.stringify(plan), b = { recipe: plan, folds: { count: 2, everyMin: 60 }, times: { mixed: '2026-12-31T08:00:00Z', foldsEnd: '2026-12-31T10:00:00Z' } }, value = (x, l) => factorValues(x).find(f => f.label === l).value;
+  const changes = recipeChanges(plan, asMade(b)); assert.deepEqual(changes.map(c => [c.key, c.from, c.to]), [['foldCount', 4, 2], ['foldEvery', 30, 60]]);
+  for (const r of [plan, toWeights(plan)]) { assert.deepEqual(applyChanges(r, changes).folds, { count: 2, everyMin: 60 }); }
+  assert.equal(JSON.stringify(plan), before); assert.deepEqual(['Stretch and fold sets', 'Time between folds', 'Kneading to last fold'].map(l => value(b, l)), [2, 60, 2]);
+  // Bakes from before this was recorded don't claim to have used the default.
+  const { folds, ...old } = plan; assert.equal(value({ recipe: old }, 'Stretch and fold sets'), null); assert.deepEqual(recipeChanges(recipe({ folds: { count: 3, everyMin: 30 } }), old), []);
 });
 
 test('boiling point and doneness fall with altitude', () => {
@@ -228,8 +249,9 @@ test('bake timeline follows logged times', () => {
   c.steps.forEach(s => near(hour(planned, s.key), s.at, 1e-6)); near(hour(planned, 'peak'), hour(planned, 'mix'), 1e-6); assert.equal(planned.steps[0].next, true);
   const late = live({ fed: 0, mixed: 12 });
   near(hour(late, 'mix'), 12); near(hour(late, 'shape'), 12 + c.bulk.hours, 1e-6); near(hour(late, 'autolyse'), 12 - c.autolyseMin / 60, 1e-6);
-  assert.ok(step(late, 'autolyse').done && !step(late, 'autolyse').logged); assert.ok(step(late, 'knead').next);
-  assert.ok(step(live({ fed: 0, mixed: 12 }, { now: T0 + 13 * H }), 'shape').next, 'folds pass on their own');
+  assert.ok(step(late, 'autolyse').done && !step(late, 'autolyse').logged); assert.ok(step(late, 'folds').next);
+  assert.ok(step(live({ fed: 0, mixed: 12 }, { now: T0 + 13 * H }), 'foldsEnd').next, 'the first fold passes on its own, and the last is asked for');
+  assert.ok(step(live({ fed: 0, mixed: 12, foldsEnd: 14 }, { now: T0 + 14 * H }), 'shape').next);
   near(hour(live({ fed: 0, peaked: 5 }), 'mix'), 5);
 });
 
@@ -240,7 +262,7 @@ test('bake timeline works back from later steps and uses the measured temperatur
   const cold = live({ mixed: 0, fridge: 5 }, { recipe: { proof: 'bulk' } }); near(hour(cold, 'shape'), 17, 1e-6); assert.ok(step(cold, 'shape').next);
   assert.ok(live({ mixed: 5, bulkEnd: 2 }).outOfOrder); assert.equal(live({}).unanchored, true); assert.equal(live({ fed: 0 }).unanchored, false);
   assert.ok(live({ autolyse: 9, mixed: 8 }).outOfOrder);
-  near(hour(live({ autolyse: 3 }), 'mix'), 3 + c.autolyseMin / 60, 1e-6); near(hour(live({ folds: 3 }), 'mix'), 2.25, 1e-6); near(hour(live({ knead: 3 }), 'mix'), 3 - 5 / 60, 1e-6);
+  near(hour(live({ autolyse: 3 }), 'mix'), 3 + c.autolyseMin / 60, 1e-6); near(hour(live({ folds: 3 }), 'mix'), 2.5, 1e-6); near(hour(live({ foldsEnd: 3 }), 'mix'), 1, 1e-6); near(hour(live({ knead: 3 }), 'mix'), 3, 1e-6); assert.ok(step(live({ knead: 3 }), 'mix').logged); near(hour(live({ mixed: 2, knead: 3 }), 'mix'), 2, 1e-6);
   assert.deepEqual(live({ fed: 0, peaked: 5, mixed: 12 }).steps.slice(0, 4).map(s => s.key), ['levain', 'peak', 'autolyse', 'mix']);
   for (const times of [{ fed: 0 }, { autolyse: 7 }, { peaked: 8 }, { folds: 9 }, { fed: 0, bulkEnd: 10 }, { fed: 0, folds: 4 }, { mixed: 8 }, { fridge: 15 }, { bulkEnd: 27 }, { proof: 28 }, { baked: 31 }]) for (const proof of ['room', 'cold', 'bulk']) {
     if (times.fridge && proof !== 'bulk') continue;
@@ -249,7 +271,7 @@ test('bake timeline works back from later steps and uses the measured temperatur
 });
 
 test('estimates always fall between the logged steps around them', () => {
-  const keys = ['fed', 'peaked', 'mixed', 'knead', 'folds', 'fridge', 'bulkEnd', 'proof', 'baked'];
+  const keys = ['fed', 'peaked', 'mixed', 'folds', 'foldsEnd', 'fridge', 'bulkEnd', 'proof', 'baked'];
   for (const proof of ['room', 'cold', 'bulk']) for (const spacing of [0.1, 3, 40]) for (const a of keys) for (const z of [...keys, 'autolyse']) {
     if (proof !== 'bulk' && [a, z].includes('fridge')) continue;
     if (z !== 'autolyse' && keys.indexOf(z) <= keys.indexOf(a)) continue;
@@ -261,10 +283,10 @@ test('estimates always fall between the logged steps around them', () => {
   }
 });
 
-test('kneading comes between mixing and folds, except for mostly rye', () => {
+test('mixing and kneading are one step, with the first fold 30 minutes later', () => {
   const keys = c => c.steps.map(s => s.key), k = keys(calculate(recipe()));
-  assert.equal(k[k.indexOf('mix') + 1], 'knead'); assert.equal(k[k.indexOf('knead') + 1], 'folds');
-  assert.ok(!keys(calculate(recipe({ flours: [{ type: 'rye', pct: 100, protein: 9 }] }))).includes('knead'));
+  assert.equal(k[k.indexOf('mix') + 1], 'folds'); assert.ok(!k.includes('knead'));
+  near(hour(live({ mixed: 3 }), 'folds'), 3.5, 1e-6); near(hour(live({ mixed: 3 }), 'foldsEnd'), 5, 1e-6);
 });
 
 test('mixer friction reminder appears only when it matters', () => {
@@ -322,7 +344,7 @@ test('autolyse and levain peak are independent of each other', () => {
 
 test('out-of-order times get the likely correction', () => {
   const at = (d, h, m = 0) => new Date(2026, 11, d, h, m).getTime(), h = 36e5;
-  const planned = { levain: 0, autolyse: 7 * h, peak: 7.8 * h, mix: 7.8 * h, knead: 7.9 * h, folds: 8.5 * h, shape: 16 * h, proof: 17 * h, bake: 31 * h };
+  const planned = { levain: 0, autolyse: 7 * h, peak: 7.8 * h, mix: 7.8 * h, folds: 8.5 * h, shape: 16 * h, proof: 17 * h, bake: 31 * h };
   const fix = T => suggestTimeFix(T, planned);
   // 12:30 and 12:45 AM entered for early afternoon
   assert.deepEqual(fix({ levain: at(31, 8), autolyse: at(31, 8), peak: at(31, 0, 30), mix: at(31, 0, 45) }), [{ key: 'peak', to: at(31, 12, 30) }, { key: 'mix', to: at(31, 12, 45) }]);

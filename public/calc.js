@@ -32,6 +32,7 @@ export const defaultRecipe = () => ({
   proof: 'cold', fridgeHours: null, // 'room': no fridge, 'cold': final proof in the fridge, 'bulk': bulk in the fridge
   goals: null, // {levainH, bulkH}: work the levain out from these times
   knead: 'hand', // or 'mixer'
+  folds: { count: 4, everyMin: 30 }, // stretch and fold sets, the first one everyMin after kneading
   oven: { tempF: null, vessel: 'covered' }, // tempF is the sea-level, no-fan temperature; null means 450
   mixins: [],
   advanced: { targetDoughTempF: null, flourTempF: null, levainTempF: null, frictionF: 0 },
@@ -196,15 +197,15 @@ const inRange = t => t >= MIN_TEMP && t <= MAX_TEMP;
 export const plannedWeights = (r, digits) => r.mode === 'weights' ? r : toWeights(r, digits);
 
 export const ovenInRange = f => f >= 300 && f <= 1000;
-/** The bake's plan with the oven it was really baked in: b.oven {vessel, convection} and the setting in b.actual.ovenF. */
-function ovenUsed(b) {
-  const plan = b.recipe, o = b.oven ?? {}, setF = ovenInRange(b.actual?.ovenF) ? b.actual.ovenF : null;
+/** The bake's plan with its own folding (b.folds) and the oven it was really baked in: b.oven {vessel, convection} and the setting in b.actual.ovenF. */
+function ownSettings(b) {
+  const plan = b.folds ? { ...b.recipe, folds: b.folds } : b.recipe, o = b.oven ?? {}, setF = ovenInRange(b.actual?.ovenF) ? b.actual.ovenF : null;
   if (setF == null && o.vessel == null && o.convection == null) return plan;
   return { ...plan, convection: o.convection ?? plan.convection, oven: { ...plan.oven, vessel: o.vessel ?? plan.oven?.vessel, setF } };
 }
 /** The recipe with the amounts, room temperature and oven that were really used. May not be calculable. */
 export function madeRecipe(b) {
-  const plan = ovenUsed(b), u = b.used, room = b.actual?.roomTempF;
+  const plan = ownSettings(b), u = b.used, room = b.actual?.roomTempF;
   const r = inRange(room) ? { ...plan, roomTempF: room } : plan;
   if (!u) return r;
   const weighed = plan.mode === 'weights', p = plannedWeights(plan, 6), flourId = f => [f.type, f.brand, f.name, f.protein].join('|');
@@ -224,7 +225,7 @@ export function madeRecipe(b) {
 /** As madeRecipe, but falls back to the plan while the amounts entered can't be right. */
 export function asMade(b) {
   const m = madeRecipe(b);
-  return m === b.recipe || !calculate(m).errors.length ? m : ovenUsed(b);
+  return m === b.recipe || !calculate(m).errors.length ? m : ownSettings(b);
 }
 
 const asPercent = r => r.mode === 'weights' ? { ...r, ...fromWeights(r) } : r;
@@ -239,6 +240,8 @@ const TRAITS = [
   ['levainHydration', 'Levain hydration', '%', 0, 2, r => r.levain.hydration],
   ['loafWeight', 'Weight of each loaf', ' g', 0, 5, r => r.loafWeight],
   ['tempF', 'Fermentation temperature', 'temp', 1, 2, r => r.fermentTempF ?? r.roomTempF],
+  ['foldCount', 'Stretch and fold sets', '', 0, 1, r => foldPlan(r).count],
+  ['foldEvery', 'Time between folds', ' min', 0, 1, r => foldPlan(r).everyMin],
   ['riseTarget', 'Rise at end of bulk', '%', 0, 1, r => r.riseTarget ?? targetRise(r.fermentTempF ?? r.roomTempF)],
 ];
 /** What differs between two versions of a recipe, as [{key, label, unit, from, to}]. exact: include tiny differences. */
@@ -247,6 +250,7 @@ export function recipeChanges(a, b, exact) {
   const out = [];
   for (const [key, label, unit, digits, min, read] of TRAITS) {
     if (key === 'riseTarget' && a.riseTarget == null && b.riseTarget == null) continue;
+    if (key.startsWith('fold') && (!b.folds || (key === 'foldEvery' && !foldPlan(b).count))) continue; // not recorded, or nothing to space out
     const [from, to] = [a, b].map(r => Number.isFinite(read(r)) ? +read(r).toFixed(digits) : null);
     if (from !== to && (exact || from == null || to == null || Math.abs(from - to) >= min - 1e-9)) out.push({ key, label, unit, from, to });
   }
@@ -265,6 +269,8 @@ export function applyChanges(r, changes) {
     else if (key === 'ratio') out.levain.ratio = to;
     else if (key === 'levainHydration') out.levain.hydration = to;
     else if (key === 'tempF') out.fermentTempF = to;
+    else if (key === 'foldCount') out.folds = { count: to, everyMin: foldPlan(out).everyMin };
+    else if (key === 'foldEvery') out.folds = { count: foldPlan(out).count, everyMin: to };
     else if (key === 'flours') { const rest = sum(to.slice(1).map(f => f.pct)); out.flours = to.map((f, i) => ({ ...f, pct: i ? f.pct : +(100 - rest).toFixed(1) })); }
     else if (key === 'mixins') out.mixins = to.map(m => ({ ...m }));
     else out[key] = to;
@@ -311,8 +317,13 @@ export function validate(r) {
   return errors;
 }
 
-// Hours after the levain goes in. The published bulk timings also count from that moment.
-const KNEAD_AT = 5 / 60, FOLDS_AT = 0.75;
+// The mix step is logged when the dough is mixed and kneaded. The published bulk timings count from the levain going in,
+// 5-10 minutes earlier, which is well inside their margin.
+/** Stretch and fold sets for a recipe. Anything missing or still being typed counts as the usual 4 sets, 30 min apart. endH: from the end of kneading to the last set. */
+export function foldPlan(r) {
+  const { count: n, everyMin: m } = r.folds ?? {}, count = Number.isInteger(n) && n >= 0 && n <= 12 ? n : 4, everyMin = m >= 5 && m <= 180 ? m : 30;
+  return { count, everyMin, endH: count * everyMin / 60 };
+}
 
 // --- Recipe -----------------------------------------------------------------
 /** calibration: {bulk, levain, bulkN, levainN}; time multipliers learned from logged bakes. */
@@ -421,6 +432,10 @@ export function calculate(r, calibration = { bulk: 1, levain: 1, bulkN: 0, levai
   if (autolyseMin && autolyseHydration < 50) warnings.push('Most of the water is in the levain, so the autolyse would be very dry. Skip it, or use less levain.');
   if (waterTempF != null && (waterTempF < 33 || waterTempF > 110)) warnings.push('The target dough temperature needs water that is icy or hot enough to harm the levain. Adjust the target, or warm or cool the flour.');
 
+  const folds = foldPlan(r);
+  folds.fits = folds.endH <= bulk.hours;
+  if (!folds.fits) warnings.push(`Stretching and folding would take longer than the ${r.proof === 'bulk' ? 'time before the fridge' : 'bulk ferment'}. Use fewer sets, or do them closer together.`);
+
   // Timeline, in hours from feeding the levain. The autolyse ends as the levain peaks.
   const mixAt = Math.max(peak.hours, autolyseMin / 60);
   const bulkEnd = mixAt + bulk.hours;
@@ -431,9 +446,8 @@ export function calculate(r, calibration = { bulk: 1, levain: 1, bulkN: 0, levai
     { at: mixAt - peak.hours, key: 'levain' },
     ...(autolyseMin ? [{ at: mixAt - autolyseMin / 60, key: 'autolyse' }] : []),
     { at: mixAt, key: 'mix' },
-    // Mostly-rye dough has too little gluten to knead.
-    ...(rye >= 50 ? [] : [{ at: mixAt + KNEAD_AT, key: 'knead' }]),
-    { at: mixAt + FOLDS_AT, key: 'folds' },
+    ...(folds.count > 1 ? [{ at: Math.min(mixAt + folds.everyMin / 60, bulkEnd), key: 'folds' }] : []),
+    ...(folds.count ? [{ at: Math.min(mixAt + folds.endH, bulkEnd), key: 'foldsEnd' }] : []),
     ...(cold ? [{ at: bulkEnd, key: 'fridge' }] : []),
     { at: shapeAt, key: 'shape' },
     { at: proofStart, key: 'proof' },
@@ -446,7 +460,7 @@ export function calculate(r, calibration = { bulk: 1, levain: 1, bulkN: 0, levai
     levain: { weight: levain, flour: levainFlour, water: levainWater, ...made, recorded: made !== plan, hydration: lh * 100, flourName: lf.name },
     prefermentedPct: levainFlour / totalFlour * 100, protein, whole, rye,
     comfortableHydration: [lowH, lowH + 10],
-    peak, bulk, rise, roomProof, bake, fridgeRise, fridgeHours, autolyseMin, autolyseHydration, waterTempF, steps,
+    peak, bulk, rise, roomProof, bake, fridgeRise, fridgeHours, autolyseMin, autolyseHydration, waterTempF, folds, steps,
   };
 }
 
@@ -540,15 +554,15 @@ export function calibrate(bakes) {
 
 // --- Following a bake -------------------------------------------------------
 /** Which logged time belongs to each timeline step. */
-export const STEP_TIME = { levain: 'fed', autolyse: 'autolyse', peak: 'peaked', mix: 'mixed', knead: 'knead', folds: 'folds', fridge: 'fridge', shape: 'bulkEnd', proof: 'proof', bake: 'baked' };
-// Easy to forget to log, so these pass on their own once their estimated time is gone.
-const PASSES = ['autolyse', 'knead', 'folds'];
+export const STEP_TIME = { levain: 'fed', autolyse: 'autolyse', peak: 'peaked', mix: 'mixed', folds: 'folds', foldsEnd: 'foldsEnd', fridge: 'fridge', shape: 'bulkEnd', proof: 'proof', bake: 'baked' };
+// Easy to forget to log, so these pass on their own once their estimated time is gone. The last fold is asked for.
+const PASSES = ['autolyse', 'folds'];
 // The levain ripens while the flour rests: both fall between feeding and mixing, in either order.
 const SIDE_BY_SIDE = ['autolyse', 'peak'];
 
 /** The first pair of logged steps in the wrong order, as [earlier step, later step], or null. */
 function clash(T) {
-  for (const order of [['levain', 'peak', 'mix', 'knead', 'folds', 'fridge', 'shape', 'proof', 'bake'], ['levain', 'autolyse', 'mix']]) {
+  for (const order of [['levain', 'peak', 'mix', 'folds', 'foldsEnd', 'fridge', 'shape', 'proof', 'bake'], ['levain', 'autolyse', 'mix']]) {
     const logged = order.filter(k => T[k] != null);
     const i = logged.findIndex((k, n) => n && T[k] < T[logged[n - 1]]);
     if (i > 0) return [logged[i - 1], logged[i]];
@@ -593,6 +607,8 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
   const useMeasured = measured >= MIN_TEMP && measured <= MAX_TEMP;
   const live = useMeasured ? calculate({ ...made, fermentTempF: measured }, calibration) : plan;
   const T = Object.fromEntries(Object.entries(b.times ?? {}).filter(([, v]) => v).map(([k, v]) => [k, Date.parse(v)]));
+  T.mixed ??= T.knead; // kneading used to be logged on its own
+  for (const k of ['mixed', 'knead']) if (k === 'knead' || T[k] == null) delete T[k];
   const unanchored = !b.planStart && !Object.keys(T).length;
   const start = b.planStart ? Date.parse(b.planStart) : new Date(`${b.date}T08:00`).getTime() || now;
 
@@ -606,8 +622,9 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
   const bulkStop = cold ? T.fridge ?? (shape0 != null ? shape0 - gap(live, 'fridge', 'shape') : null) : shape0;
   const peakGap = gap(plan, 'levain', 'mix'), restMs = plan.autolyseMin * 6e4;
   const rested = T.autolyse != null ? T.autolyse + restMs : -Infinity;
-  const mix = T.mixed ?? (T.knead != null ? T.knead - KNEAD_AT * 36e5
-    : T.folds != null ? T.folds - FOLDS_AT * 36e5
+  const firstFold = plan.folds.everyMin * 6e4;
+  const mix = T.mixed ?? (T.folds != null ? T.folds - firstFold
+    : T.foldsEnd != null ? T.foldsEnd - plan.folds.endH * 36e5
     : T.peaked != null ? Math.max(T.peaked, rested)
     : T.fed != null ? Math.min(Math.max(T.fed + peakGap, rested), bulkStop ?? Infinity)
     : T.autolyse != null ? rested
@@ -618,8 +635,8 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
   t.levain = Math.min(mix - peakGap, T.autolyse ?? Infinity, T.peaked ?? Infinity);
   t.peak = Math.min((T.fed ?? t.levain) + peakGap, mix);
   t.autolyse = mix - restMs;
-  t.knead = mix + KNEAD_AT * 36e5;
-  t.folds = mix + FOLDS_AT * 36e5;
+  t.folds = mix + firstFold;
+  t.foldsEnd = (T.folds ?? t.folds) + (plan.folds.count - 1) * firstFold;
   if (cold) t.fridge = bulkStop ?? mix + bulkMs;
   t.shape = cold ? (T.fridge ?? t.fridge) + gap(live, 'fridge', 'shape') : bulkStop ?? mix + bulkMs;
   t.proof = proof0 ?? (T.bulkEnd ?? t.shape) + gap(live, 'shape', 'proof');
@@ -661,7 +678,7 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
 }
 
 /**
- * The group of ingredients (or the bake) someone following this timeline needs now: 'levain', 'autolyse', 'mix', 'bake' or null.
+ * The group of ingredients (or the bake) someone following this timeline needs now: 'levain', 'autolyse', 'mix', 'folds', 'bake' or null.
  * It follows the timeline's next step, except where that would hide something still in use.
  */
 export function currentStage(tl, now = Date.now()) {
@@ -673,7 +690,8 @@ export function currentStage(tl, now = Date.now()) {
     const resting = rest && !rest.logged && (!rest.done || now < rest.time + tl.plan.autolyseMin * 6e4);
     return resting ? 'autolyse' : 'mix';
   }
-  return ['levain', 'autolyse', 'bake'].includes(next) ? next : null;
+  if (next === 'foldsEnd') return 'folds';
+  return ['levain', 'autolyse', 'folds', 'bake'].includes(next) ? next : null;
 }
 
 export const RATINGS = { crumb: 'Crumb', spring: 'Oven spring', crust: 'Crust', flavor: 'Flavor' };
@@ -706,6 +724,9 @@ export const FACTORS = [
   ['Dough temperature', 'temp', b => b.actual?.doughTempF],
   ['Rise at end of bulk', '%', b => b.actual?.risePct],
   ['Bulk time outside the fridge', 'h', b => bulkActual(b)],
+  ['Stretch and fold sets', '', b => b.recipe.folds ? foldPlan(b.recipe).count : null],
+  ['Time between folds', ' min', b => b.recipe.folds && foldPlan(b.recipe).count ? foldPlan(b.recipe).everyMin : null],
+  ['Kneading to last fold', 'h', b => hoursBetween(b.times?.mixed, b.times?.foldsEnd)],
   ['Indoor humidity', '%', b => b.actual?.humidity],
   ['Oven setting', 'temp', b => b.actual?.ovenF],
   ['Bake time', ' min', b => b.actual?.bakeMin],

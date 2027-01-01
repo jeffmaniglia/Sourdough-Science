@@ -76,6 +76,10 @@ npm test
 
 Ingredients are grouped by stage: the levain, the autolyse, then the dough mix, each with exact weights. On a bake's page, each ingredient's planned amount sits next to a box for what you really used. Leave a box blank if you followed the plan. The section for the next step on the timeline opens by itself, and the rest stay minimized until you select them.
 
+## Stretching and folding
+
+The usual plan is 4 sets, 30 minutes apart, which takes the first two hours after kneading. Log Mix and knead dough when you finish kneading, as the folds and bulk count from then. Choose another schedule in the calculator, or on a bake's page to change just that bake. Log the time of the last fold on the bake, and compare how different schedules turned out under What works. Folding doesn't change the predicted bulk time.
+
 ## Altitude and oven
 
 Altitude and oven type are set once, on the calculator, and apply to every recipe. They adjust the oven setting, bake time, the loaf temperature to aim for, and bulk time. Each bake keeps the values it was logged with.
