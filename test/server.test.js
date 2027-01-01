@@ -222,7 +222,7 @@ async function kitchenOf(call) {
   const r = id(), b = id(), s = id();
   await call('PUT', 'settings', { altitudeFt: 5000, unit: 'C', other: 'PRIVATE' });
   await call('PUT', `starters/${s}`, { name: 'Doughlene', since: '2020-01-01', kept: 'fridge', flours: [{ type: 'rye', pct: 100, protein: 9 }], notes: 'PRIVATE', lastFed: '2026-01-01T00:00:00Z', containerG: 123456, remindHours: 654321 });
-  await call('PUT', `recipes/${r}`, { ...RECIPE, notes: 'Use cold water', starterId: s, schedule: { step: 'ready', note: 'PRIVATE' }, history: [{ bakeName: 'PRIVATE' }], extra: 'PRIVATE' });
+  await call('PUT', `recipes/${r}`, { ...RECIPE, notes: 'Use cold water', from: { by: 'Cy', name: 'Base', x: 'PRIVATE' }, starterId: s, schedule: { step: 'ready', note: 'PRIVATE' }, history: [{ bakeName: 'PRIVATE' }], extra: 'PRIVATE' });
   await call('PUT', `bakes/${b}`, { name: 'Sunday', date: '2026-01-02', recipe: { ...RECIPE, id: r, starterId: s, altitudeFt: 5000, notes: 'PRIVATE', history: [{ x: 'PRIVATE' }] }, starter: { id: s, name: 'Doughlene', notes: 'PRIVATE' },
     times: { fed: '2026-01-01T08:00:00Z', mixed: '2026-01-01T20:00:00Z', bulkEnd: '2026-01-02T08:00:00Z', other: 'PRIVATE' }, levainPeak: 'yes', actual: { doughTempF: 74, risePct: 55 }, predicted: { peakH: 7, cal: { bulk: 1, levain: 1, x: 'PRIVATE' } }, ratings: { crumb: 4 }, worked: 'Long proof', pin: { step: 'PRIVATE' }, extra: 'PRIVATE' });
   return { r, b, s, photo: (await json(call('POST', `bakes/${b}/photos`, jpeg))).id };

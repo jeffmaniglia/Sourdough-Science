@@ -63,11 +63,11 @@ export function createSharing(db) {
   const views = {
     recipes(r) {
       const { altitudeFt, convection } = settingsOf(r.owner); // the kitchen its oven temperature and times are for
-      return { ...pick(r, { ...RECIPE, notes: long, updated: time }), altitudeFt: num(altitudeFt) ?? 0, convection: Boolean(convection), pace: paceOf(r.owner, r.starterId), starter: starterLink(r.owner, r.starterId) };
+      return { ...pick(r, { ...RECIPE, notes: long, from: obj({ by: short, name: short }) }), altitudeFt: num(altitudeFt) ?? 0, convection: Boolean(convection), pace: paceOf(r.owner, r.starterId), starter: starterLink(r.owner, r.starterId) };
     },
     bakes(b) {
       const from = b.recipe && typeof b.recipe === 'object' ? b.recipe : {}, linked = sharedAt('recipes', from.id) != null && read('recipes', from.id)?.owner === b.owner;
-      return { ...pick(b, BAKE), recipe: { ...pick(from, RECIPE), ...(linked && { id: from.id }) }, photos: photosOf(b.id), starter: starterLink(b.owner, from.starterId) };
+      return { ...pick(b, BAKE), recipe: { ...pick(from, RECIPE), ...(linked && { id: from.id }) }, photos: photosOf(b.id), pace: paceOf(b.owner, from.starterId), starter: starterLink(b.owner, from.starterId) };
     },
     starters: s => ({ ...pick(s, STARTER), pace: paceOf(s.owner, s.id) }),
   };
