@@ -74,13 +74,13 @@ npm test
 
 ## Putting the dough together
 
-Ingredients are grouped by stage: the levain, the autolyse, then the dough mix, each with exact weights. They're in the calculator and on each bake's page, where they follow the amounts you really used.
+Ingredients are grouped by stage: the levain, the autolyse, then the dough mix, each with exact weights. On a bake's page, each ingredient's planned amount sits next to a box for what you really used. Leave a box blank if you followed the plan.
 
 ## Altitude and oven
 
 Altitude and oven type are set once, on the calculator, and apply to every recipe. They adjust the oven setting, bake time, the loaf temperature to aim for, and bulk time. Each bake keeps the values it was logged with.
 
-To bake differently once, use the Baking section on the bake's page. Change the oven setting, pot or stone, or the fan, and that bake's time updates. The recipe doesn't change.
+To bake differently once, use the Bake section on the bake's page. Change the oven setting, pot or stone, or the fan, and that bake's time updates. The recipe doesn't change.
 
 ## Planning from goal times
 

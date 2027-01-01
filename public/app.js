@@ -372,7 +372,7 @@ function bakeText(k) {
   return k.convection ? `Preheat to ${ovenTemp(k.stillF)}. Bake ${k.firstStage} min with steam and the fan off, then ${rest} with the fan on at ${ovenTemp(k.ovenF)}. ${done}`
     : `Preheat to ${ovenTemp(k.ovenF)}. Bake ${k.firstStage} min with steam, then ${rest} without. ${done}`;
 }
-function bakeDetails(c) {
+function bakeNotes(c) {
   const k = c.bake, open = k.vessel !== 'covered', notes = [];
   if (k.altitudeFt >= 1000) {
     notes.push(`At ${height(k.altitudeFt)} water boils at ${temp(k.boilF)}, so the middle of the loaf can’t get much hotter than that. Don’t wait for the sea-level 205–210°F (96–99°C).`);
@@ -380,16 +380,18 @@ function bakeDetails(c) {
     notes.push('Thinner air also lets dough rise faster, and the bulk time allows for that. Flour is often drier up high, so you may want a little more water.');
   }
   if (k.convection) notes.push(open ? 'Keep the fan off while there’s steam. Moving air carries it away and sets the crust too soon.' : 'The fan setting is 25°F (14°C) lower than a conventional oven. Inside a covered pot the fan makes little difference until the lid comes off.');
-  return [
-    h('div', { className: 'predict' },
+  return notes.map(n => h('p', { className: 'muted' }, n));
+}
+function bakeNumbers(c) {
+  const k = c.bake, open = k.vessel !== 'covered';
+  return h('div', { className: 'predict' },
       h('div', null, h('span', null, open && k.convection ? 'Oven, fan off then on' : 'Set the oven to'), h('b', null, open && k.convection ? `${ovenTemp(k.stillF)}, ${ovenTemp(k.ovenF)}` : ovenTemp(k.ovenF))),
       h('div', null, h('span', null, open ? 'First bake with steam' : 'First bake with lid on'), h('b', null, `${k.firstStage} min`)),
       h('div', null, h('span', null, open ? 'Then bake without steam' : 'Then bake with lid off'), h('b', null, `${secondStage(k)} more`)),
       h('div', null, h('span', null, 'Total bake time'), h('b', null, `${k.low}–${k.high} min`)),
-      h('div', null, h('span', null, 'Take out at'), h('b', null, `${inside(k)} inside`))),
-    ...notes.map(n => h('p', { className: 'muted' }, n)),
-    h('small', null, 'Bake times are estimates for one loaf. Start checking 5 min early, and log what worked.')];
+      h('div', null, h('span', null, 'Take out at'), h('b', null, `${inside(k)} inside`)));
 }
+const bakeDetails = c => [bakeNumbers(c), ...bakeNotes(c), h('small', null, 'Bake times are estimates for one loaf. Start checking 5 min early, and log what worked.')];
 
 const KNEAD = { hand: 'By hand', mixer: 'In a stand mixer' };
 function kneadText(r) {
@@ -612,21 +614,41 @@ function bakeView(id) {
   const p = plannedWeights(r), pick = ({ type, brand, name, protein }) => ({ type, protein, ...(brand && { brand }), ...(name && { name }) });
   const used = b.used ?? { flours: p.flours.map(f => ({ ...pick(f), weight: null })), mixins: p.mixins.map(m => ({ name: m.name, weight: null })), weights: blankWeights() };
   const useChange = () => { b.used = used; change(); };
-  const amount = (label, obj, key, planned, hint) => field(label, obj, key, { unit: 'g', min: 0, onchange: useChange, placeholder: planned == null ? '' : num(planned), hint });
-  const usedFlours = h('div'), usedMixins = h('div'), made = h('div');
+  // Rows sit in the stage they go in. The plan decides which, so a box never moves while it's being typed in.
+  const rests = c.autolyseMin > 0, held = rests && c.reserve > 0;
+  const levainRows = h('tbody'), restRows = h('tbody'), mixRows = h('tbody'), flourEdit = h('div'), made = h('div'), usedError = h('div');
+  const levainNote = h('p'), restNote = h('p'), mixNote = h('p'), waterNote = h('small');
+  const usedRow = (name, obj, key, planned, extra, label = typeof name === 'string' ? name : 'Mix-in') => h('tr', null, h('td', null, name, extra), h('td', null, planned == null ? '–' : grams(planned)), h('td', null,
+    h('input', { type: 'number', step: 'any', inputMode: 'decimal', min: 0, 'aria-label': `${label} used, in grams`, value: obj[key] ?? '', oninput: e => { obj[key] = e.target.value === '' ? null : Number(e.target.value); useChange(); } })));
   const drawUsed = () => {
-    const remove = (list, i, name) => h('button', { type: 'button', 'aria-label': `Remove ${name}`, onclick: () => { list.splice(i, 1); drawUsed(); useChange(); } }, '×');
-    usedFlours.replaceChildren(...used.flours.map((f, i) => h('div', { className: 'line' },
+    const w = used.weights, remove = (list, i, name) => h('button', { type: 'button', 'aria-label': `Remove ${name}`, onclick: () => { list.splice(i, 1); drawUsed(); useChange(); } }, '×');
+    const flours = used.flours.map((f, i) => usedRow(flourName(f), f, 'weight', p.flours[i]?.weight)), water = usedRow('Water', w, 'water', p.weights.water, waterNote), salt = usedRow('Salt', w, 'salt', p.weights.salt);
+    const mixins = used.mixins.map((m, i) => i < p.mixins.length ? usedRow(m.name || 'Mix-in', m, 'weight', p.mixins[i].weight)
+      : usedRow(h('span', { className: 'added' }, h('input', { 'aria-label': 'Mix-in name', placeholder: 'Mix-in', value: m.name ?? '', oninput: e => { m.name = e.target.value; useChange(); } }), remove(used.mixins, i, m.name || 'mix-in')), m, 'weight'));
+    levainRows.replaceChildren(usedRow('Starter', w, 'seed', p.weights.seed), usedRow(c.levain?.flourName ?? 'Flour', w, 'feedFlour', p.weights.feedFlour, null, 'Flour fed to the levain'), usedRow('Water', w, 'feedWater', p.weights.feedWater, null, 'Water fed to the levain'));
+    restRows.replaceChildren(...(rests ? [...flours, water, ...(held ? [] : [salt])] : []));
+    mixRows.replaceChildren(...(rests ? [] : [...flours, water]), usedRow('Levain', w, 'levain', p.weights.levain), ...(rests && !held ? [] : [salt]), ...mixins);
+    flourEdit.replaceChildren(...used.flours.map((f, i) => h('div', { className: 'line mix' },
       flourSelect('Flour', { key: f.brand ?? f.type, name: f.name }, x => { delete f.name; delete f.brand; Object.assign(f, x); drawUsed(); useChange(); }),
-      amount('Weight', f, 'weight', p.flours[i]?.weight), field('Protein', f, 'protein', { unit: '%', min: 0, onchange: useChange }),
-      i >= p.flours.length && remove(used.flours, i, flourName(f)))));
-    usedMixins.replaceChildren(...used.mixins.map((m, i) => i < p.mixins.length ? amount(m.name || 'Mix-in', m, 'weight', p.mixins[i].weight)
-      : h('div', { className: 'line mix' }, field('Mix-in', m, 'name', { type: 'text', onchange: useChange }), amount('Weight', m, 'weight'), remove(used.mixins, i, m.name || 'mix-in'))));
+      field('Protein', f, 'protein', { unit: '%', min: 0, onchange: useChange }), i >= p.flours.length && remove(used.flours, i, flourName(f)))));
   };
   drawUsed();
+  const drawStages = () => {
+    const m = asMade(b), now = calculate(m);
+    for (const el of [levainNote, restNote, mixNote, waterNote]) el.replaceChildren();
+    if (now.errors.length) return;
+    const L = now.levain, { autolyse, mix } = doughStages(now), warm = now.waterTempF != null ? `Use water at ${temp(now.waterTempF)}. ` : '', back = keptBack(now);
+    const built = ['seed', 'feedFlour', 'feedWater'].map(k => used.weights[k] ?? p.weights[k]), build = built.some(x => x != null) ? built.reduce((x, y) => x + (y ?? 0), 0) : L.build;
+    levainNote.append(h('strong', null, `Makes ${grams(build)}. Use ${grams(L.weight)} in the dough.`), m.levain.ratio > 0 ? ` Peaks in about ${range(now.peak)} at ${temp(now.tempF)}.` : ' Use it at its peak.');
+    if (back) waterNote.append(`${grams(now.water - now.reserve)} now, ${grams(now.reserve)} kept back`);
+    if (rests) restNote.append(h('strong', null, autolyse ? `Mix ${grams(autolyse.total)}, then rest ${now.autolyseMin} min.` : 'No rest needed.'), ` ${warm}${back ? 'Keep back the salt too.' : ''}`);
+    else restNote.append('Skip it. Mostly-rye dough has little gluten to develop.');
+    mixNote.append(h('strong', null, `Makes ${grams(mix.total)} of dough.`), ` ${rests ? '' : warm}When the levain peaks, ${!autolyse ? 'mix everything together' : `work it into the autolysed dough${back ? ', with the salt dissolved in the water you kept back' : ''}`}.${now.mixins.length ? ' Add mix-ins last.' : ''} Bulk starts now.`);
+  };
   const drawMade = () => {
     const m = madeRecipe(b), d = calculate(m);
-    if (d.errors.length) { made.replaceChildren(...[...new Set(d.errors)].map(e => h('p', { className: 'error' }, e)), h('p', { className: 'muted' }, 'Until that’s fixed, everything here uses the planned amounts.')); return; }
+    usedError.replaceChildren(); made.replaceChildren();
+    if (d.errors.length) { usedError.replaceChildren(...[...new Set(d.errors)].map(e => h('p', { className: 'error' }, e)), h('p', { className: 'muted' }, 'Until that’s fixed, everything here uses the planned amounts.')); return; }
     const row = (n, a, z) => h('tr', { className: a !== z ? 'diff' : '' }, h('td', null, n), h('td', null, a), h('td', null, z)), of = (x, fn) => x.errors.length ? '–' : fn(x);
     made.replaceChildren(h('table', null, h('thead', null, h('tr', null, h('th', null, 'Differences are shaded'), h('th', null, 'Planned'), h('th', null, 'Actual'))), h('tbody', null,
       row('Hydration', `${num(r.hydration)}%`, `${num(m.hydration)}%`), row('Salt', `${num(r.salt)}%`, `${num(m.salt)}%`), row('Levain', `${num(r.levain.pct)}%`, `${num(m.levain.pct)}%`),
@@ -693,21 +715,21 @@ function bakeView(id) {
   // The oven for this bake only. The recipe's own settings stay as they are.
   const oven = { vessel: b.oven?.vessel ?? r.oven?.vessel ?? 'covered', type: (b.oven?.convection ?? r.convection) ? 'fan' : 'still' };
   const ovenField = field('Oven setting', b.actual, 'ovenF', { unit: 'temp', onchange: change, hint: 'What the dial says. Blank uses the suggestion.' });
-  const baking = h('div', { 'aria-live': 'polite' }), stages = h('div', { className: 'stages' });
+  const baking = h('div', { 'aria-live': 'polite' }), why = h('div'), whyBox = h('details', null, h('summary', null, 'About these numbers'), why);
   const drawBaking = () => {
     const m = asMade(b), now = calculate(m), plan = c.bake, set = b.actual.ovenF;
-    stages.replaceChildren(...(now.errors.length ? [h('p', { className: 'muted' }, 'This bake’s recipe can’t be calculated.')] : stagePanels(now, m)));
     if (now.errors.length) return baking.replaceChildren();
     const k = now.bake, suggested = calculate({ ...m, oven: { ...m.oven, setF: null } }).bake;
     ovenField.querySelector('input').placeholder = ovenTemp(suggested.ovenF).replace(/\D+$/, '');
     const moved = plan && (k.low !== plan.low || k.high !== plan.high || k.ovenF !== plan.ovenF || k.vessel !== plan.vessel || k.convection !== plan.convection);
     baking.replaceChildren(...[set != null && !ovenInRange(set) && h('p', { className: 'error' }, `Enter an oven setting between ${ovenTemp(300)} and ${ovenTemp(1000)}. Until then, this uses the suggested setting.`),
-      moved && h('p', { className: 'muted' }, `Changed for this bake. The recipe’s plan was ${ovenTemp(plan.ovenF)} for ${plan.low}–${plan.high} min in total.`), ...bakeDetails(now)].filter(Boolean));
+      moved && h('p', { className: 'muted' }, `Changed for this bake. The recipe’s plan was ${ovenTemp(plan.ovenF)} for ${plan.low}–${plan.high} min in total.`), bakeNumbers(now)].filter(Boolean));
+    why.replaceChildren(...bakeNotes(now), h('p', { className: 'muted' }, 'Bake times are estimates for one loaf. Start checking 5 min early.'));
   };
   const ovenChange = () => { b.oven = { vessel: oven.vessel, convection: oven.type === 'fan' }; change(); };
   refreshBake = drawPlan;
   const drawResult = () => {
-    drawPlan(); drawMade(); drawBaking();
+    drawPlan(); drawMade(); drawStages(); drawBaking();
     const rows = [['Levain peak', b.predicted.peakH, levainActual(b)], [coldBulk ? 'Bulk before the fridge' : 'Bulk', b.predicted.bulkH, bulkActual(b)]];
     result.replaceChildren(h('table', null, h('thead', null, h('tr', null, h('th', null, ''), h('th', null, 'Predicted'), h('th', null, 'Actual'))),
       h('tbody', null, rows.map(([n, p, a]) => h('tr', null, h('td', null, n), h('td', null, dur(p)), h('td', null, dur(a)))),
@@ -726,6 +748,10 @@ function bakeView(id) {
     h('a', { href: `api/photos/${p}`, target: '_blank' }, h('img', { src: `api/photos/${p}`, alt: `${bakeName(b)}, photo ${i + 1}`, loading: 'lazy' })),
     h('button', { type: 'button', className: 'danger', onclick: attempt(async () => { if (!confirm('Delete this photo?')) return; await api('DELETE', `photos/${p}`); b.photos = b.photos.filter(x => x !== p); drawPhotos(); }) }, 'Delete'))));
   drawPhotos();
+  const stage = (name, rows, text, ...more) => h('section', { className: 'panel' }, h('h2', null, name),
+    rows.children.length > 0 && h('table', { className: 'used' }, h('thead', null, h('tr', null, h('th', null, 'Ingredient'), h('th', null, 'Plan'), h('th', null, 'Used (g)'))), rows), text, more);
+  const flourBox = h('details', null, h('summary', null, 'Change or add flours'), flourEdit,
+    h('button', { type: 'button', className: 'small', onclick: () => { used.flours.push({ type: 'ww', protein: FLOURS.ww.protein, weight: null }); drawUsed(); } }, 'Add flour'));
 
   return [
     h('div', { className: 'top' }, h('div', null, h('a', { href: '#/bakes' }, 'All bakes'), title, saved),
@@ -737,21 +763,21 @@ function bakeView(id) {
       field('Bake name', b, 'name', { type: 'text', placeholder: r.name || 'Untitled recipe', hint: recipeName(b) ? `Recipe: ${recipeName(b)}. Leave blank to use its name.` : null, onchange: () => { title.textContent = bakeName(b); change(); } }),
       field('Bake date', b, 'date', { type: 'date', required: true, onchange: v => { if (!v) b.date = localInput(Date.now()).slice(0, 10); change(); } }))),
     schedule,
-    h('details', { className: 'stage-list', open: !b.times.mixed && !b.times.baked }, h('summary', null, 'Ingredients for each stage'), stages),
+    h('p', { className: 'muted' }, 'Enter what the scale said under Used. Anything left blank counts as planned.'), usedError,
+    h('div', { className: 'stages' },
+      stage('1. Levain', levainRows, levainNote),
+      stage('2. Autolyse', restRows, restNote, rests && flourBox),
+      stage('3. Dough mix', mixRows, mixNote, !rests && flourBox, h('button', { type: 'button', className: 'small', onclick: () => { used.mixins.push({ name: '', weight: null }); drawUsed(); mixRows.lastChild.querySelector('input').focus(); } }, 'Add mix-in')),
+      h('section', { className: 'panel stage-bake' }, h('h2', null, '4. Bake'),
+        h('div', { className: 'fields' }, ovenField,
+          select('Baked', oven, 'vessel', { covered: 'In a covered pot', open: 'On a stone with steam' }, ovenChange),
+          select('Oven', oven, 'type', { still: 'Conventional', fan: 'Convection (fan)' }, ovenChange, 'These change this bake only, not your recipe'),
+          field('Actual total bake time', b.actual, 'bakeMin', { unit: 'min', onchange: change }),
+          field('Inside the loaf', b.actual, 'internalF', { unit: 'temp', onchange: change }),
+          field('Baked weight', b.actual, 'bakedWeight', { unit: 'g per loaf', onchange: change })),
+        h('p', null), baking, whyBox)),
     h('div', { className: 'split' },
       h('div', null,
-        h('section', { className: 'panel' }, h('h2', null, 'What you used'),
-          h('p', { className: 'muted' }, 'Enter what the scale said. Anything left blank counts as the planned amount, shown in gray.'),
-          usedFlours,
-          h('div', { className: 'fields' }, amount('Water', used.weights, 'water', p.weights.water, 'Not counting the levain'), amount('Levain', used.weights, 'levain', p.weights.levain, 'Added to the dough'), amount('Salt', used.weights, 'salt', p.weights.salt)),
-          usedMixins,
-          h('p', null), h('div', { className: 'row' }, h('button', { type: 'button', onclick: () => { used.flours.push({ type: 'ww', protein: FLOURS.ww.protein, weight: null }); drawUsed(); } }, 'Add flour'),
-            h('button', { type: 'button', onclick: () => { used.mixins.push({ name: '', weight: null }); drawUsed(); } }, 'Add mix-in')),
-          h('h3', null, 'Levain build'),
-          h('div', { className: 'fields' }, amount('Starter', used.weights, 'seed', p.weights.seed), amount('Flour fed', used.weights, 'feedFlour', p.weights.feedFlour), amount('Water fed', used.weights, 'feedWater', p.weights.feedWater)),
-          h('h3', null, 'Planned and actual'), made, h('p', null),
-          h('p', { className: 'muted' }, `Planned at ${temp(planned)}${r.altitudeFt ? `, ${height(r.altitudeFt)} altitude` : ''}. ${FRIDGE[r.proof]}.`),
-          b.starter && h('p', { className: 'muted' }, `Starter: ${b.starter.name}${b.starter.since ? `, ${age(b.starter.since, b.date)} old at this bake` : ''}`)),
         h('section', { className: 'panel' }, h('h2', null, 'Measurements'),
           h('div', { className: 'fields' },
             field('Room temperature', b.actual, 'roomTempF', { unit: 'temp', onchange: change, hint: `Planned ${temp(r.roomTempF)}` }),
@@ -764,18 +790,10 @@ function bakeView(id) {
             b.actual.proofH != null && field('Final proof', b.actual, 'proofH', { unit: 'h', onchange: change }),
           ),
           h('h3', null, 'Predicted and actual'), result,
-          h('small', null, coldBulk ? 'To teach the calculator your starter’s speed, log Mix dough and Into fridge on the timeline, plus the dough’s temperature and its rise going into the fridge.' : 'To teach the calculator your starter’s speed, log Mix dough and Shape on the timeline, plus dough temperature and rise.')),
-        h('section', { className: 'panel' }, h('h2', null, 'Baking'),
-          h('p', { className: 'muted' }, 'Change these for this bake only. The bake time updates, and your recipe stays the same.'),
-          h('div', { className: 'fields' }, ovenField,
-            select('Baked', oven, 'vessel', { covered: 'In a covered pot', open: 'On a stone with steam' }, ovenChange),
-            select('Oven', oven, 'type', { still: 'Conventional', fan: 'Convection (fan)' }, ovenChange)),
-          h('p', null), baking,
-          h('h3', null, 'How it went'),
-          h('div', { className: 'fields' },
-            field('Actual total bake time', b.actual, 'bakeMin', { unit: 'min', onchange: change }),
-            field('Inside the loaf', b.actual, 'internalF', { unit: 'temp', onchange: change }),
-            field('Baked weight', b.actual, 'bakedWeight', { unit: 'g per loaf', onchange: change })))),
+          h('small', null, coldBulk ? 'To teach the calculator your starter’s speed, log Mix dough and Into fridge on the timeline, plus the dough’s temperature and its rise going into the fridge.' : 'To teach the calculator your starter’s speed, log Mix dough and Shape on the timeline, plus dough temperature and rise.'),
+          h('details', null, h('summary', null, 'Planned and actual dough'), made,
+            h('p', { className: 'muted' }, `Planned at ${temp(planned)}${r.altitudeFt ? `, ${height(r.altitudeFt)} altitude` : ''}. ${FRIDGE[r.proof]}.`),
+            b.starter && h('p', { className: 'muted' }, `Starter: ${b.starter.name}${b.starter.since ? `, ${age(b.starter.since, b.date)} old at this bake` : ''}`)))),
       h('div', null,
         h('section', { className: 'panel' }, h('h2', null, 'How it turned out'),
           choices('Proofing, judged from the crumb', b, 'proofing', Object.entries(PROOFING), change),

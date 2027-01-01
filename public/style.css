@@ -88,8 +88,11 @@ p, td { overflow-wrap: anywhere; }
   .line { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 42px; } .line:not(.mix) > label:first-child { grid-column: 1 / -1; }
 }
 
-.stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 0 16px; align-items: start; }
-.stage-list { margin: 0 0 16px; } .stage-list .panel { margin: 8px 0; } .panel table + p { margin-top: 12px; }
+.stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 0 16px; align-items: start; }
+.stages .panel { padding: 14px 16px; } .stages .panel > p:last-child { margin-bottom: 0; } .stage-bake { grid-column: 1 / -1; }
+.used td, .used th { padding: 4px 6px; } .used td:first-child, .used th:first-child { padding-left: 0; } .used td:last-child, .used th:last-child { width: 84px; padding-right: 0; } .used td small { display: block; } .used td:nth-child(2) { white-space: nowrap; font-weight: 650; }
+.used input { margin: 0; min-height: 38px; padding: 5px 8px; } .used .added { display: flex; gap: 4px; } .used .added button { padding: 0; min-height: 38px; flex: 0 0 34px; }
+button.small { min-height: 36px; padding: 4px 12px; font-size: .9rem; margin-top: 10px; } .panel table + p { margin-top: 12px; }
 
 /* Schedule timeline */
 :root { --cold: #2b6f9e; } @media (prefers-color-scheme: dark) { :root { --cold: #86c3ea; } }
