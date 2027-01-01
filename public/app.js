@@ -702,7 +702,7 @@ function bakeView(id) {
     planNote.className = tl.outOfOrder ? 'error' : 'muted';
   };
   const note = tl => tl.unanchored ? 'Select any point to set its time, and the rest fill in around it.'
-      : tl.measured ? `Bulk and proof estimates use your measured dough temperature, ${temp(tl.measured)}.` : 'Select a point to log or change its time. The estimates after it update.';
+      : tl.measured ? `Bulk and proof estimates use your measured dough temperature, ${temp(tl.measured)}.` : 'Select a point to log or change its time. The estimates change based on these updates.';
     ;
   const orderNote = tl => {
     const [first, second] = tl.outOfOrder.map(k => tl.steps.find(s => s.key === k)), said = s => `${SHORT[s.key]} (${clock(s.time)})`;
