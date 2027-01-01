@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages, currentStage, foldPlan } from '../public/calc.js';
+import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages, currentStage, foldPlan, recipeFromBake } from '../public/calc.js';
 import { BRANDS } from '../public/brands.js';
 
 const near = (a, b, tol = 0.01) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`);
@@ -125,6 +125,25 @@ test('folding takes the first two hours of bulk unless changed, on the recipe or
   const { folds, ...old } = plan; assert.equal(value({ recipe: old }, 'Stretch and fold sets'), null); assert.deepEqual(recipeChanges(recipe({ folds: { count: 3, everyMin: 30 } }), old), []);
 });
 
+test('a new recipe from a bake reproduces the bake and leaves its recipe alone', () => {
+  for (const mode of ['percent', 'weights']) {
+    const base = { ...recipe({ name: 'Base', loaves: 2, mixins: [{ name: 'Seeds', pct: 5 }], goals: { levainH: 8, bulkH: null } }), id: 'x', updated: 'y', history: [1], altitudeFt: 5000, convection: false };
+    const plan = mode === 'percent' ? base : toWeights(base), p = toWeights(plan), before = JSON.stringify(plan);
+    const used = { flours: [...p.flours.map(f => ({ ...f, weight: null })), { type: 'rye', protein: 9, weight: 60 }], mixins: [{ name: 'Seeds', weight: 0 }, { name: 'Raisins', weight: 80 }], weights: { ...blankWeights(), water: 720 } };
+    const b = { recipe: plan, used, folds: { count: 3, everyMin: 45 }, oven: { vessel: 'open', convection: true }, actual: { ovenF: 475, roomTempF: 80 } };
+    const { recipe: n, changes, oven } = recipeFromBake(b), was = calculate(asMade(b)), c = calculate({ ...n, altitudeFt: 5000, convection: true });
+    near(c.doughWeight, was.doughWeight, 2); near(c.water, was.water, 3); near(c.salt, was.salt, 0.3); near(c.levain.weight, was.levain.weight, 2);
+    assert.deepEqual(c.flours.map(f => f.name), was.flours.map(f => f.name)); assert.deepEqual(c.mixins.map(m => m.name), ['Raisins']);
+    assert.equal(c.bake.ovenF, 475); assert.equal(n.oven.vessel, 'open'); assert.deepEqual(n.folds, { count: 3, everyMin: 45 }); assert.equal(n.roomTempF, plan.roomTempF);
+    for (const k of ['id', 'updated', 'history', 'altitudeFt', 'convection']) assert.ok(!(k in n), k);
+    assert.ok(!('setF' in n.oven) && oven && changes.length > 3); assert.equal(JSON.stringify(plan), before);
+    assert.equal(recipeFromBake(b, [{ key: 'riseTarget', to: 60 }]).recipe.riseTarget, 60);
+    const same = recipeFromBake({ recipe: plan, actual: {} }); assert.deepEqual(same.changes, []); assert.equal(same.oven, false);
+  }
+  const baked = recipe({ weightMode: 'baked', loafWeight: 850 }), b = { recipe: baked, used: { flours: toWeights(baked).flours.map(f => ({ ...f, weight: null })), mixins: [], weights: { ...blankWeights(), water: 400 } } };
+  near(calculate(recipeFromBake(b).recipe).doughWeight, calculate(asMade(b)).doughWeight, 1);
+});
+
 test('boiling point and doneness fall with altitude', () => {
   near(boilingF(0), 212, 0.1); near(boilingF(2000), 208.3, 0.4); near(boilingF(5000), 202.9, 0.4); near(boilingF(7500), 198.3, 0.5);
   const at = ft => bakePlan({ doughG: 900, altitudeFt: ft });
@@ -215,6 +234,18 @@ test('calibration learns a fast starter and ignores incomplete bakes', () => {
   assert.equal(calibrate([bake(5, { actual: {} })]).bulkN, 0);
 });
 
+test('a levain used early, or a bake left out, doesn’t teach the starter’s timing', () => {
+  const base = calculate(recipe()).bulk.hours, at = h => new Date(Date.parse('2026-12-31T00:00:00Z') + h * 36e5).toISOString();
+  const full = o => { const b = bake(base * 0.8); return { ...b, ...o, times: { ...b.times, fed: at(-6), peaked: at(-1), ...o?.times } }; }, n = o => { const c = calibrate([full(o)]); return [c.bulkN, c.levainN]; };
+  assert.deepEqual(n(), [1, 1]); assert.deepEqual(n({ levainPeak: 'yes', skipTiming: false }), [1, 1]);
+  assert.deepEqual(n({ levainPeak: 'early' }), [1, 0]); assert.deepEqual(n({ levainPeak: 'unsure' }), [1, 0]);
+  for (const levainPeak of [undefined, 'yes', 'early', 'unsure']) assert.deepEqual(n({ levainPeak, skipTiming: true }), [0, 0]);
+  const rest = [bake(base * 0.8), bake(base * 0.8)]; assert.deepEqual(calibrate([...rest, { ...bake(base * 3), skipTiming: true }]), calibrate(rest));
+  // The peak leaves the timeline, and a time logged for it no longer counts as out of order.
+  const keys = tl => tl.steps.map(s => s.key); assert.ok(keys(live({ fed: 0 })).includes('peak')); assert.ok(!keys(live({ fed: 0 }, { levainPeak: 'early' })).includes('peak'));
+  assert.ok(live({ fed: 0, peaked: 6, mixed: 5 }).outOfOrder); assert.equal(live({ fed: 0, peaked: 6, mixed: 5 }, { levainPeak: 'early' }).outOfOrder, null);
+});
+
 test('fridge options change the schedule', () => {
   const get = (proof, o) => calculate(recipe({ proof, ...o })), at = (c, k) => c.steps.find(s => s.key === k)?.at;
   const room = get('room'), cold = get('cold'), bulk = get('bulk');
@@ -241,7 +272,7 @@ test('fridge time never counts as fermentation speed', () => {
 });
 
 const H = 36e5, T0 = Date.parse('2026-03-01T08:00Z');
-const live = (times, o = {}) => bakeTimeline({ recipe: recipe(o.recipe), actual: o.actual ?? {}, planStart: o.planStart, times: Object.fromEntries(Object.entries(times).map(([k, h]) => [k, new Date(T0 + h * H).toISOString()])) }, undefined, o.now ?? T0);
+const live = (times, o = {}) => bakeTimeline({ recipe: recipe(o.recipe), actual: o.actual ?? {}, planStart: o.planStart, levainPeak: o.levainPeak, times: Object.fromEntries(Object.entries(times).map(([k, h]) => [k, new Date(T0 + h * H).toISOString()])) }, undefined, o.now ?? T0);
 const step = (tl, k) => tl.steps.find(s => s.key === k), hour = (tl, k) => (step(tl, k).time - T0) / H;
 
 test('bake timeline follows logged times', () => {

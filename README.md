@@ -94,6 +94,8 @@ In the Levain section, switch "Plan it by" to **Goal times** and enter when you 
 
 The Starters page tracks each starter's age, storage, feeding flour, last feeding and notes. Pick a starter in a recipe's Levain section and its timing is learned from its own bakes.
 
+If you had to mix before the levain peaked, or aren't sure it had, say so in the Dough mix section on the bake's page. That leaves the bake out of your starter's timing. Untick the box there to count its bulk time anyway, or tick it to leave out any other bake.
+
 ### Feeding reminders
 
 Set "Feed every" on a starter to see when it's next due. For a reminder, choose **Add to calendar** on the Starters page, pick how often and when to start, and add the repeating event to Apple Calendar or Outlook. For Google Calendar, import the downloaded file on a computer, or add your Google account to the iPhone's Calendar app and pick that calendar. Your calendar does the reminding, so the app doesn't need to be running. The event keeps its own schedule; change or delete it in your calendar.
@@ -104,7 +106,7 @@ The Flours page lists built-in and saved flours by brand. Add as many flours as 
 
 ## Recipes and bakes
 
-A recipe is your ideal, and it changes over time. Starting a bake copies the recipe as that bake's plan. On the bake's page, give the bake its own name, enter what you really weighed, and compare planned with actual. Predictions and "What works" use the actual amounts. Under "Next time", tick what should carry over and choose Update recipe. The recipe keeps a dated list of its changes; earlier bakes keep their own record.
+A recipe is your ideal, and it changes over time. Starting a bake copies the recipe as that bake's plan. On the bake's page, give the bake its own name, enter what you really weighed, and compare planned with actual. Predictions and "What works" use the actual amounts. Under "Next time", tick what should carry over and choose Update recipe. To keep the original as it is, choose Create new recipe instead, which makes a separate recipe from what this bake used. The recipe keeps a dated list of its changes; earlier bakes keep their own record.
 
 ## License
 

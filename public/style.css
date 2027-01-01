@@ -94,6 +94,8 @@ p, td { overflow-wrap: anywhere; }
 .gist { font-weight: 400; color: var(--muted); } .badge { margin-left: auto; font-size: .88rem; font-weight: 500; color: var(--muted); } .stage.current .badge { color: var(--accent); font-weight: 700; }
 .stage-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px 28px; padding: 0 16px 16px; align-items: start; } .stage-body > .whole, .stage-body > :only-child { grid-column: 1 / -1; }
 @media (max-width: 760px) { .stage-body { grid-template-columns: minmax(0, 1fr); } }
+.create { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 12px; } .create label { flex: 1 1 220px; }
+.stage-body fieldset { margin: 4px 0 8px; } .stage-body .ticks { margin: 0 0 6px; } .stage-body small { display: block; }
 .folding { display: grid; gap: 14px; } .last-fold { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; } .last-fold label { flex: 0 1 260px; }
 .fold-times { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; padding: 0; } .fold-times li { background: var(--soft); border-radius: 7px; padding: 5px 10px; } .fold-times span { display: block; font-size: .82rem; color: var(--muted); } .fold-times time { font-weight: 650; }
 .used td, .used th { padding: 4px 6px; } .used td:first-child, .used th:first-child { padding-left: 0; } .used td:last-child, .used th:last-child { width: 84px; padding-right: 0; } .used td small { display: block; } .used td:nth-child(2) { white-space: nowrap; font-weight: 650; }

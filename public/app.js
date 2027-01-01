@@ -1,7 +1,7 @@
 import {
   FLOURS, RATINGS, calculate, calibrate, defaultRecipe, targetRise, score, advise, factorValues,
   bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F,
-  plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges, doughStages, ovenInRange, currentStage, foldPlan,
+  plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges, doughStages, ovenInRange, currentStage, foldPlan, recipeFromBake,
 } from './calc.js';
 
 import { BRANDS } from './brands.js';
@@ -193,7 +193,7 @@ function recipeHistory(r) {
   const list = [...(state.recipes.find(x => x.id === r.id)?.history ?? [])].reverse();
   return list.length > 0 && h('details', null, h('summary', null, `How this recipe has changed (${list.length})`),
     h('ul', { className: 'notes' }, list.map(e => h('li', null, h('strong', null, new Date(e.date).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })),
-      e.bakeId && [', from ', state.bakes.some(b => b.id === e.bakeId) ? h('a', { href: `#/bakes/${e.bakeId}` }, e.bakeName) : e.bakeName],
+      e.bakeId && [e.created ? ', created from ' : ', from ', state.bakes.some(b => b.id === e.bakeId) ? h('a', { href: `#/bakes/${e.bakeId}` }, e.bakeName) : e.bakeName],
       e.changes.map(c => h('div', null, changeText(c)))))));
 }
 
@@ -584,6 +584,7 @@ function recipesView() {
 const bakesByDate = () => [...state.bakes].sort((a, b) => b.date.localeCompare(a.date));
 const bakeName = b => b.name?.trim() || b.recipe.name || 'Untitled recipe';
 const recipeName = b => state.recipes.find(r => r.id === b.recipe.id)?.name || b.recipe.name;
+const PEAKED = { yes: 'Yes', early: 'No, mixed early', unsure: 'Not sure' };
 const PROOFING = { under: 'Underproofed', right: 'Just right', over: 'Overproofed' };
 
 function bakesView() {
@@ -695,14 +696,38 @@ function bakeView(id) {
     if (draft.id === next.id && draft.updated === now.updated) { draft = { ...applyChanges(draft, chosen), updated: next.updated }; keepDraft(); }
     picked.clear(); drawResult(); say(`${next.name} updated.`);
   });
+  // Or keep the original and make another recipe out of this bake.
+  const newName = { v: '' }, nameBox = field('New recipe name', newName, 'v', { type: 'text' }), created = h('p');
+  const createRecipe = attempt(async () => {
+    const errors = calculate(madeRecipe(b)).errors; if (errors.length) return say(errors[0]);
+    const name = newName.v.trim() || nameBox.querySelector('input').placeholder;
+    state.recipes = (await api('GET', 'state')).recipes;
+    if (state.recipes.some(x => x.name.trim().toLowerCase() === name.toLowerCase())) { nameBox.querySelector('input').focus(); return say(`You already have a recipe called ${name}. Choose another name.`); }
+    const lessons = offers().filter(x => ['tempF', 'riseTarget'].includes(x.key) && (picked.get(x.key) ?? x.on)), { recipe, changes } = recipeFromBake(b, lessons), now = new Date().toISOString();
+    const copy = { ...recipe, id: uid(), name, updated: now, history: [{ date: now, created: true, bakeId: b.id, bakeName: bakeName(b), bakeDate: b.date, changes }] };
+    await api('PUT', `recipes/${copy.id}`, copy); upsert(state.recipes, copy);
+    newName.v = nameBox.querySelector('input').value = '';
+    created.replaceChildren(h('strong', null, `${name} created. `), h('button', { type: 'button', className: 'small', onclick: () => openDraft(state.recipes.find(x => x.id === copy.id) ?? copy) }, 'Open it'));
+    drawResult(); say(`${name} created.`);
+  });
+  const drawCreate = list => {
+    const { changes, oven } = recipeFromBake(b), saved = state.recipes.some(x => x.id === r.id);
+    if (saved && !list.length && !changes.length && !oven) return created.hasChildNodes() ? [created] : [];
+    const base = b.name?.trim() || `${r.name || 'Untitled recipe'}, ${day(b.date)}`, taken = n => state.recipes.some(x => x.name.trim().toLowerCase() === n.toLowerCase());
+    let name = base; for (let i = 2; taken(name); i++) name = `${base} (${i})`;
+    nameBox.querySelector('input').placeholder = name;
+    return [h('h3', null, saved ? 'Or create a new recipe' : 'Create a recipe from this bake'),
+      h('p', { className: 'muted' }, `Uses this bake’s amounts, loaf size, folding and oven${list.some(x => ['tempF', 'riseTarget'].includes(x.key)) ? ', plus the temperature and rise if ticked above' : ''}.${saved ? ' The original recipe stays the same.' : ''}`),
+      h('div', { className: 'create' }, nameBox, h('button', { type: 'button', onclick: createRecipe }, 'Create new recipe')), created];
+  };
   const drawUpdate = () => {
     const now = state.recipes.find(x => x.id === r.id), list = offers();
-    if (!now) return [h('p', { className: 'muted' }, 'This bake’s recipe isn’t saved. Open it in the calculator to save it.'), h('button', { onclick: () => openDraft(r) }, 'Open this recipe')];
+    if (!now) return [h('p', { className: 'muted' }, 'This bake’s recipe isn’t saved. Open it in the calculator to save it.'), h('button', { onclick: () => openDraft(r) }, 'Open this recipe'), ...drawCreate(list)];
     return [h('h3', null, `Update ${now.name}`),
       ...(list.length ? [h('p', { className: 'muted' }, 'Tick what should become part of your ideal recipe. This bake keeps its own record.'),
         h('div', { className: 'ticks' }, list.map(x => h('label', null, h('input', { type: 'checkbox', checked: picked.get(x.key) ?? x.on ?? false, onchange: e => picked.set(x.key, e.target.checked) }), h('span', null, changeText(x)))))]
         : [h('p', { className: 'muted' }, 'Your recipe already matches this bake.')]),
-      h('div', { className: 'row' }, list.length > 0 && h('button', { className: 'primary', onclick: updateRecipe }, 'Update recipe'), h('button', { onclick: () => openDraft(now) }, 'Open this recipe'))];
+      h('div', { className: 'row' }, list.length > 0 && h('button', { className: 'primary', onclick: updateRecipe }, 'Update recipe'), h('button', { onclick: () => openDraft(now) }, 'Open this recipe')), ...drawCreate(list)];
   };
 
   const plan = timelinePanel([h('h2', null, 'Timeline'), h('span')]), planNote = h('p', { className: 'muted' }), schedule = h('div', { className: 'schedule' }, plan.panel);
@@ -745,7 +770,7 @@ function bakeView(id) {
     const tl = bakeTimeline(b, b.predicted.cal ?? learn(state.bakes.filter(x => x !== b), r.starterId));
     timeline = tl; syncStages(); drawFolds();
     if (!tl) { plan.draw([]); planNote.textContent = 'This bake’s recipe can’t be calculated, so there is no timeline.'; return; }
-    const m = asMade(b), before = { ...stepText(tl.plan, m), peak: ['Levain peaks', 'It should be domed, bubbly and just about to fall. Logging this teaches the calculator your levain’s speed.'] }, after = stepText(tl.live, m);
+    const m = asMade(b), before = { ...stepText(tl.plan, m), peak: ['Levain peaks', 'It should be domed, bubbly and just about to fall. Logging this teaches the calculator your levain’s speed. If you mix before it peaks, or aren’t sure, say so under Dough mix.'] }, after = stepText(tl.live, m);
     plan.draw(tl.steps.map(s => {
       const [title, info] = (['levain', 'autolyse', 'peak', 'mix'].includes(s.key) ? before : after)[s.key], field = STEP_TIME[s.key];
       return { ...s, label: s.key === 'mix' ? mixTitle(tl.plan) : null, title, info, unset: tl.unanchored, cold: isCold(s.key, r), note: s.logged ? 'Logged' : 'Estimated',
@@ -784,11 +809,21 @@ function bakeView(id) {
   };
   const ovenChange = () => { b.oven = { vessel: oven.vessel, convection: oven.type === 'fan' }; change(); };
   refreshBake = drawPlan;
+  // Whether the levain was ready, and whether this bake should teach the calculator anything about the starter.
+  const peak = { v: null }, peakNote = h('small'), skipBox = h('input', { type: 'checkbox', onchange: () => { b.skipTiming = skipBox.checked; change(); } });
+  const peakPick = choices('Had the levain peaked when you mixed?', peak, 'v', Object.entries(PEAKED), () => { b.levainPeak = peak.v; b.skipTiming = peak.v !== 'yes'; change(); });
+  const drawPeak = () => {
+    const v = b.levainPeak ?? (b.times.peaked ? 'yes' : null);
+    peakPick.querySelectorAll('input').forEach((x, i) => { x.checked = Object.keys(PEAKED)[i] === v; });
+    skipBox.checked = Boolean(b.skipTiming);
+    peakNote.textContent = (v === 'early' ? 'A levain used early is less active, so bulk may take longer than estimated. Go by the rise. ' : '')
+      + (b.skipTiming ? 'This bake’s levain and bulk times won’t change your predictions.' : v === 'early' || v === 'unsure' ? 'Its bulk time still counts toward your predictions, but its levain time doesn’t.' : '');
+  };
   const drawResult = () => {
-    drawPlan(); drawMade(); drawStages(); drawBaking();
+    drawPlan(); drawMade(); drawStages(); drawBaking(); drawPeak();
     const rows = [['Levain peak', b.predicted.peakH, levainActual(b)], [coldBulk ? 'Bulk before the fridge' : 'Bulk', b.predicted.bulkH, bulkActual(b)]];
     result.replaceChildren(h('table', null, h('thead', null, h('tr', null, h('th', null, ''), h('th', null, 'Predicted'), h('th', null, 'Actual'))),
-      h('tbody', null, rows.map(([n, p, a]) => h('tr', null, h('td', null, n), h('td', null, dur(p)), h('td', null, dur(a)))),
+      h('tbody', null, rows.map(([n, p, a], i) => h('tr', null, h('td', null, n), h('td', null, dur(p)), h('td', null, i || !['early', 'unsure'].includes(b.levainPeak) ? dur(a) : b.levainPeak === 'early' ? 'Mixed early' : a ? `${dur(a)}, not sure` : 'Not sure'))),
         coldBulk && h('tr', null, h('td', null, 'Rise going into the fridge'), h('td', null, b.predicted.fridgeRise == null ? '–' : `${b.predicted.fridgeRise}%`), h('td', null, b.actual.fridgeRisePct ? `${num(b.actual.fridgeRisePct)}%` : '–')),
         h('tr', null, h('td', null, coldBulk ? 'Rise at end of bulk' : 'Rise'), h('td', null, `${b.predicted.rise}%`), h('td', null, b.actual.risePct ? `${num(b.actual.risePct)}%` : '–')))));
     const { tips: t } = advise(b);
@@ -809,7 +844,7 @@ function bakeView(id) {
   const stages = h('div', { className: 'stages' },
     stage('levain', '1. Levain', ingredients(levainRows), h('div', null, levainNote)),
     stage('autolyse', '2. Autolyse', ingredients(restRows), h('div', null, restNote, rests && flourBox)),
-    stage('mix', '3. Dough mix', ingredients(mixRows), h('div', null, mixNote, !rests && flourBox, h('button', { type: 'button', className: 'small', onclick: () => { used.mixins.push({ name: '', weight: null }); drawUsed(); mixRows.lastChild.querySelector('input').focus(); } }, 'Add mix-in'))),
+    stage('mix', '3. Dough mix', ingredients(mixRows), h('div', null, mixNote, peakPick, h('div', { className: 'ticks' }, h('label', null, skipBox, h('span', null, 'Leave this bake out of my starter’s timing'))), peakNote, !rests && flourBox, h('button', { type: 'button', className: 'small', onclick: () => { used.mixins.push({ name: '', weight: null }); drawUsed(); mixRows.lastChild.querySelector('input').focus(); } }, 'Add mix-in'))),
     stage('folds', '4. Stretch and fold', h('div', null, foldNote, lastFoldBox), h('div', null, foldFields(folding, () => { b.folds = { ...folding }; change(); }), h('p', null), h('small', null, 'This changes this bake only, not your recipe.'))),
     stage('bake', '5. Bake', h('div', { className: 'whole' },
       h('div', { className: 'fields' }, ovenField,
@@ -953,12 +988,12 @@ function startersView() {
   return [
     h('div', { className: 'top' }, h('h1', null, 'Starters'), h('button', { className: 'primary', onclick: () => { location.hash = '#/starters/new'; } }, 'Add a starter')),
     list.length ? h('ul', { className: 'list' }, list.map(s => {
-      const bakes = state.bakes.filter(b => b.recipe.starterId === s.id).length;
+      const own = state.bakes.filter(b => b.recipe.starterId === s.id), bakes = own.length, skipped = own.filter(b => b.skipTiming).length;
       return h('li', null,
         h('div', { className: 'starter' }, h('a', { className: 'name', href: `#/starters/${s.id}` }, s.name),
           s.since && h('div', { className: 'age' }, `Continuously fed for ${age(s.since)}`),
           h('div', { className: 'muted' }, [s.keptNote ? `${KEPT[s.kept]} (${s.keptNote})` : KEPT[s.kept], `fed ${s.flours.map(f => `${s.flours.length > 1 ? `${num(f.pct)}% ` : ''}${flourName(f)}`).join(', ')}`, s.often].filter(Boolean).join(' · ')),
-          h('div', { className: 'muted' }, `${s.lastFed ? `Last fed ${ago(s.lastFed)}, ${clock(s.lastFed)}` : 'No feeding logged'} · ${bakes} ${bakes === 1 ? 'bake' : 'bakes'}`),
+          h('div', { className: 'muted' }, `${s.lastFed ? `Last fed ${ago(s.lastFed)}, ${clock(s.lastFed)}` : 'No feeding logged'} · ${bakes} ${bakes === 1 ? 'bake' : 'bakes'}${skipped ? `, ${skipped} left out of its timing` : ''}`),
           feedDue(s) && h('div', { className: feedDue(s) <= Date.now() ? 'overdue' : 'muted' }, dueText(feedDue(s))),
           s.containerG > 0 && h('div', { className: 'muted' }, `Empty container: ${num(s.containerG)} g`),
           s.notes && h('p', { className: 'starter-notes' }, s.notes)),
@@ -1038,7 +1073,7 @@ function insightsView() {
     const draw = () => {
       const [x, y] = [pick.a, pick.b].map(i => state.bakes.find(b => b.id === i)), fx = factorValues(x), fy = factorValues(y);
       const flour = b => asMade(b).flours.filter(f => f.pct).map(f => `${num(f.pct)}% ${flourName(f)}`).join(', ');
-      const rows = [...fx.map((f, i) => [f.label, factorText(f), factorText(fy[i])]), ['Flour', flour(x), flour(y)], ['Fridge', FRIDGE[x.recipe.proof], FRIDGE[y.recipe.proof]], ['Starter', x.starter?.name ?? '–', y.starter?.name ?? '–'], ['Kneading', KNEAD[x.recipe.knead] ?? '–', KNEAD[y.recipe.knead] ?? '–'], ['Proofing', PROOFING[x.proofing] ?? '–', PROOFING[y.proofing] ?? '–'],
+      const rows = [...fx.map((f, i) => [f.label, factorText(f), factorText(fy[i])]), ['Flour', flour(x), flour(y)], ['Fridge', FRIDGE[x.recipe.proof], FRIDGE[y.recipe.proof]], ['Starter', x.starter?.name ?? '–', y.starter?.name ?? '–'], ['Levain peaked before mixing', ...[x, y].map(b => PEAKED[b.levainPeak ?? (b.times?.peaked ? 'yes' : '')] ?? '–')], ['Kneading', KNEAD[x.recipe.knead] ?? '–', KNEAD[y.recipe.knead] ?? '–'], ['Proofing', PROOFING[x.proofing] ?? '–', PROOFING[y.proofing] ?? '–'],
         ...Object.entries(RATINGS).map(([key, t]) => [t, String(x.ratings[key] ?? '–'), String(y.ratings[key] ?? '–')])];
       table.replaceChildren(h('table', null, h('thead', null, h('tr', null, h('th', null, 'Differences are shaded'), h('th', null, 'First'), h('th', null, 'Second'))),
         h('tbody', null, rows.map(([n, p, q]) => h('tr', { className: p !== q ? 'diff' : '' }, h('td', null, n), h('td', null, p), h('td', null, q))))));

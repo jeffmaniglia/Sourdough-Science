@@ -287,6 +287,30 @@ export function applyChanges(r, changes) {
   return w;
 }
 
+/**
+ * A new recipe from what a bake really used: amounts, loaf size, folding and oven. The bake's own recipe is left alone.
+ * lessons: extra changes to include, as from recipeChanges. Returns {recipe, changes}, where changes compares it with the bake's plan
+ * and oven says whether the oven differs.
+ */
+export function recipeFromBake(b, lessons = []) {
+  const plan = b.recipe, made = asMade(b), skip = ['tempF', 'riseTarget', 'proof'];
+  let r;
+  if (plan.mode === 'weights') r = { ...made, roomTempF: plan.roomTempF, flours: made.flours.filter(f => f.weight > 0), mixins: made.mixins.filter(m => m.weight > 0) };
+  else {
+    const changes = recipeChanges(plan, made, true).filter(x => !skip.includes(x.key));
+    r = applyChanges(plan, changes);
+    if (changes.some(x => x.key === 'loafWeight')) r.weightMode = 'dough'; // what was weighed out is always dough
+  }
+  if (lessons.length) r = applyChanges(r, lessons);
+  // Recipes keep the sea-level temperature for a conventional oven, so undo the fan and altitude.
+  const from = calculate(plan).bake, to = calculate(made).bake, { setF, ...oven } = { ...plan.oven, ...made.oven };
+  if (setF != null && from && to) { const seaLevelF = to.stillF - from.extraF; if (ovenInRange(seaLevelF)) oven.tempF = seaLevelF; }
+  // The kitchen's altitude and oven type are settings, not part of a recipe.
+  const { id, updated, history, altitudeFt, convection, ...recipe } = { ...r, oven };
+  return { recipe: JSON.parse(JSON.stringify(recipe)), changes: recipeChanges(plan, recipe, true),
+    oven: (oven.tempF ?? DEFAULT_OVEN_F) !== (plan.oven?.tempF ?? DEFAULT_OVEN_F) || (oven.vessel ?? 'covered') !== (plan.oven?.vessel ?? 'covered') };
+}
+
 // --- Validation -------------------------------------------------------------
 // Only values that can't be calculated are errors. Unusual values get a suggestion instead.
 const MIN_TEMP = 33, MAX_TEMP = 95;
@@ -531,12 +555,15 @@ export const hoursBetween = (a, b) => {
 };
 /** Bulk time outside the fridge. */
 export const bulkActual = b => hoursBetween(b.times?.mixed, b.recipe.proof === 'bulk' ? b.times?.fridge : b.times?.bulkEnd);
-export const levainActual = b => hoursBetween(b.times?.fed, b.times?.peaked);
+export const levainActual = b => b.levainPeak === 'early' ? null : hoursBetween(b.times?.fed, b.times?.peaked);
 
-/** Compares logged times with the uncalibrated model at the temperature and rise actually measured. */
+/**
+ * Compares logged times with the uncalibrated model at the temperature and rise actually measured.
+ * b.skipTiming leaves a bake out. b.levainPeak is 'yes', 'early' (mixed before it peaked) or 'unsure'; only a peak someone is sure of counts.
+ */
 export function calibrate(bakes) {
   const bulk = [], lev = [];
-  for (const b of [...bakes].sort((x, y) => y.date.localeCompare(x.date))) {
+  for (const b of bakes.filter(x => !x.skipTiming).sort((x, y) => y.date.localeCompare(x.date))) {
     const r = asMade(b), base = calculate(r);
     if (base.errors.length) continue;
     const bh = bulkActual(b), rise = r.proof === 'bulk' ? b.actual?.fridgeRisePct : b.actual?.risePct;
@@ -544,7 +571,7 @@ export function calibrate(bakes) {
       const tempF = clamp(b.actual.doughTempF, MIN_TEMP, MAX_TEMP);
       bulk.push(Math.log(bh / bulkHours(tempF, r.levain.pct, rise * pressureRatio(r.altitudeFt ?? 0), doughSpeed({ whole: base.whole, salt: r.salt, hydration: r.hydration }))));
     }
-    const lvh = levainActual(b);
+    const lvh = b.levainPeak === 'unsure' ? null : levainActual(b);
     if (lvh && base.peak.hours > 0) lev.push(Math.log(lvh / base.peak.hours));
   }
   // Latest 10 bakes, pulled toward 1 while there is little data; mistyped times are capped.
@@ -609,6 +636,7 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
   const T = Object.fromEntries(Object.entries(b.times ?? {}).filter(([, v]) => v).map(([k, v]) => [k, Date.parse(v)]));
   T.mixed ??= T.knead; // kneading used to be logged on its own
   for (const k of ['mixed', 'knead']) if (k === 'knead' || T[k] == null) delete T[k];
+  if (b.levainPeak === 'early') delete T.peaked; // it never got there
   const unanchored = !b.planStart && !Object.keys(T).length;
   const start = b.planStart ? Date.parse(b.planStart) : new Date(`${b.date}T08:00`).getTime() || now;
 
@@ -643,7 +671,7 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
   t.bake = (T.proof ?? t.proof) + gap(live, 'proof', 'bake');
 
   const keys = plan.steps.map(s => s.key);
-  if (made.levain.ratio > 0 || T.peaked != null) keys.splice(keys.indexOf('mix'), 0, 'peak');
+  if (b.levainPeak !== 'early' && (made.levain.ratio > 0 || T.peaked != null)) keys.splice(keys.indexOf('mix'), 0, 'peak');
   const steps = keys.map(key => ({ key, time: T[STEP_TIME[key]] ?? t[key], logged: T[STEP_TIME[key]] != null }));
   const beside = s => SIDE_BY_SIDE.includes(s.key);
   let limit = Infinity, side = Infinity;
