@@ -449,3 +449,32 @@ test('comparing a recipe with itself finds nothing, in either form', () => {
   const r = defaultRecipe();
   assert.deepEqual(recipeChanges(r, r, true), []); assert.deepEqual(recipeChanges(r, toWeights(r)), []);
 });
+
+test('planning a step for a set time moves the rest of the timeline around it', () => {
+  const at0 = Date.parse('2026-12-31T08:00:00Z'), H = 36e5, iso = h => new Date(at0 + h * H).toISOString();
+  const run = (pin, times = {}, r = {}, now = 0, actual = {}) => { const tl = bakeTimeline({ recipe: recipe(r), date: '2026-12-31', planStart: iso(0), pin: pin && { step: pin[0], time: iso(pin[1]) }, times: Object.fromEntries(Object.entries(times).map(([k, v]) => [k, iso(v)])), actual }, undefined, at0 + now * H);
+    return { ...tl, h: k => ((k === 'ready' ? tl.ready : tl.steps.find(s => s.key === k)).time - at0) / H }; };
+  const c = calculate(recipe({ proof: 'cold' })), cold = { proof: 'cold' }, plain = run(null, {}, cold), keys = c.steps.map(s => s.key);
+  near(plain.h('ready') - plain.h('bake'), (c.bake.low + c.bake.high) / 120 + 2); assert.equal(plain.pin, null);
+  near(calculate(recipe({ flours: [{ type: 'rye', pct: 100, protein: 9 }] })).ready.coolH, 24);
+  // Nothing logged: every gap stays as it was, whichever step is set.
+  for (const k of ['ready', ...keys]) { const x = run([k, 60], {}, cold); near(x.h(k), 60); for (const j of [...keys, 'ready']) near(x.h(j) - plain.h(j), 60 - plain.h(k)); }
+  assert.ok(run(['ready', 5], {}, cold).pin.missed); assert.equal(run(['ready', 90], {}, cold).pin.missed, undefined);
+  // Mixed: bulk runs as it would, and the fridge takes up the difference.
+  const free = run(null, { mixed: 8 }, cold), held = run(['ready', free.h('ready') + 5], { mixed: 8 }, cold);
+  near(held.h('mix'), 8); near(held.h('shape'), free.h('shape')); near(held.h('proof'), free.h('proof')); near(held.h('bake'), free.h('bake') + 5);
+  assert.ok(held.pin.gap.chill); near(held.pin.gap.haveH - held.pin.gap.needH, 5);
+  const bulk = { proof: 'bulk' }, f2 = run(null, { mixed: 8 }, bulk), h2 = run(['bake', f2.h('bake') + 4], { mixed: 8 }, bulk);
+  near(h2.h('fridge'), f2.h('fridge')); near(h2.h('shape'), f2.h('shape') + 4); near(h2.h('proof'), f2.h('proof') + 4); assert.ok(h2.pin.gap.chill);
+  // No fridge: the wait before the step changes, and the steps after it follow.
+  const f3 = run(null, { mixed: 8 }, { proof: 'room' }), h3 = run(['shape', f3.h('shape') - 1], { mixed: 8 }, { proof: 'room' });
+  near(h3.h('bake'), f3.h('bake') - 1); assert.equal(h3.pin.gap.chill, false); near(h3.pin.gap.haveH - h3.pin.gap.needH, -1);
+  const f4 = run(null, { fed: 0 }, cold), h4 = run(['mix', f4.h('mix') + 2], { fed: 0 }, cold); near(h4.h('mix') - h4.h('autolyse'), f4.h('mix') - f4.h('autolyse')); near(h4.h('levain'), 0);
+  // A logged time always wins, and a plan that's already been passed is left out.
+  const done = run(['mix', 20], { mixed: 8 }, cold); near(done.h('mix'), 8); assert.equal(done.pin, null);
+  const late = run(['bake', 7], { mixed: 8 }, cold); assert.ok(late.pin.late); near(late.h('bake'), free.h('bake'));
+  const soon = run(['bake', 10], { mixed: 8 }, cold); near(soon.h('bake'), free.h('bake')); near((soon.pin.soonest - at0) / H, free.h('proof') + 8); assert.ok(!soon.steps.some(s => s.pinned));
+  assert.equal(run(['fridge', 20], {}, cold).pin, null); // a step this recipe no longer has
+  for (const s of [held, h2, h3, h4]) s.steps.reduce((a, b) => { assert.ok(b.time >= a.time); return b; });
+  const out = run(['ready', 60], { mixed: 8, baked: 30 }, cold, 31, { bakeMin: 60 }); near(out.h('ready'), 33); assert.equal(out.ready.pinned, false);
+});

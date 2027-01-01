@@ -34,6 +34,8 @@ const rough = hrs => num(Math.round(hrs * 2) / 2);
 const range = b => `${rough(b.low)}–${rough(b.high)} h`;
 const localInput = d => { const x = new Date(d); return new Date(x - x.getTimezoneOffset() * 6e4).toISOString().slice(0, 16); };
 const clock = d => new Date(d).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+/** With the date too, as a bake can be planned more than a week ahead. */
+const dated = d => `${new Date(d).toLocaleDateString([], { weekday: 'short', month: 'numeric', day: 'numeric' })}, ${new Date(d).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
 const day = s => new Date(s + 'T12:00').toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
 // Altitude and oven type belong to the kitchen, so they live in settings and are stamped onto each bake.
 const kitchen = r => ({ ...r, altitudeFt: state.settings.altitudeFt ?? 0, convection: Boolean(state.settings.convection) });
@@ -181,12 +183,11 @@ function openSavedDraft(userId) {
     if (d?.levain && d.flours && d.advanced && d.mixins) draft = d;
   } catch { /* start fresh */ }
 }
-let startAt = null, startFrom = null; // schedule start: time, and 'feed' or 'mix'
 const keepDraft = () => { try { localStorage.setItem(draftKey, JSON.stringify(draft)); } catch { /* private mode */ } };
 const blankDraft = mode => mode === 'weights'
   ? { ...defaultRecipe(), mode, weights: blankWeights(), flours: defaultRecipe().flours.map(f => ({ ...f, weight: null })) } : defaultRecipe();
 function setMode(mode) {
-  startAt = startFrom = null;
+  delete draft.schedule;
   if (mode === 'weights') {
     // An untouched recipe has nothing worth converting, so start blank rather than with example weights.
     const untouched = JSON.stringify({ ...draft, mode: 'percent' }) === JSON.stringify(defaultRecipe());
@@ -203,7 +204,7 @@ function setMode(mode) {
 let calcTab = 'design'; try { calcTab = sessionStorage.getItem('calcTab') === 'recipe' ? 'recipe' : 'design'; } catch { /* private mode */ }
 const keepTab = tab => { calcTab = tab; try { sessionStorage.setItem('calcTab', tab); } catch { /* private mode */ } };
 /** Opens a recipe in the calculator: a saved one on its Recipe tab, a new one on Design. */
-function openDraft({ history, ...r }, tab = r.id ? 'recipe' : 'design') { keepTab(tab); startAt = startFrom = null; draft = clone(r); keepDraft(); if (location.hash === '#/' || !location.hash) render(); else location.hash = '#/'; }
+function openDraft({ history, ...r }, tab = r.id ? 'recipe' : 'design') { keepTab(tab); draft = clone(r); keepDraft(); if (location.hash === '#/' || !location.hash) render(); else location.hash = '#/'; }
 
 const changeValue = (c, v) => v == null ? '–' : c.unit === 'temp' ? temp(v) : c.unit === 'proof' ? FRIDGE[v]
   : c.unit === 'parts' ? v.map(x => `${num(x.pct)}% ${x.type ? flourName(x) : x.name || 'mix-in'}`).join(', ') || 'none' : num(v, 2) + c.unit;
@@ -246,7 +247,7 @@ function goalText(r, { missed, altTempF, altPct }) {
 }
 
 function calculatorView() {
-  const r = draft, results = h('div'), schedule = h('div', { className: 'schedule' }), weighed = r.mode === 'weights';
+  const r = draft, results = h('div'), weighed = r.mode === 'weights', timeline = schedulePanel(r), schedule = h('div', { className: 'schedule' }, timeline.panel);
   const goalNote = h('div'), flag = h('span');
   const update = () => {
     if (!weighed && r.goals) {
@@ -260,7 +261,7 @@ function calculatorView() {
       if (d) { r.flours.forEach((f, i) => { f.pct = d.flours[i].pct; }); r.mixins.forEach((m, i) => { m.pct = d.mixins[i].pct; }); Object.assign(r.levain, d.levain); Object.assign(r, { hydration: d.hydration, salt: d.salt, weightMode: 'dough', loafWeight: d.loafWeight }); }
       setTotal();
     }
-    keepDraft(); results.replaceChildren(...resultPanels(r, () => tabs.show('design'))); schedule.replaceChildren(...schedulePanel(r));
+    keepDraft(); results.replaceChildren(...resultPanels(r, () => tabs.show('design'))); timeline.draw();
     const { errors, warnings } = calculate(kitchen(r), cal(r)), fix = new Set(errors).size;
     flag.textContent = fix ? `${fix} to fix` : warnings.length ? `${warnings.length} ${warnings.length === 1 ? 'warning' : 'warnings'}` : ''; flag.className = fix ? 'flag bad' : 'flag'; };
   const setTotal = () => { total.textContent = weighed ? `Total ${num(r.flours.reduce((a, f) => a + (f.weight || 0), 0))} g` : `Total ${num(r.flours.reduce((a, f) => a + (f.pct || 0), 0))}%`; };
@@ -296,19 +297,40 @@ function calculatorView() {
     const copy = await saveRecipe({ ...r, id: r.id ?? uid() }, { check: true }); if (!copy) return;
     r.id = copy.id; r.updated = copy.updated; keepDraft(); if (stale) stale.remove(); past.replaceChildren(...[recipeHistory(r)].filter(Boolean)); say('Recipe saved.');
   });
-  const startBake = attempt(async () => {
+  // start: when the levain is fed. set: the time planned around, as {step, time}. mixed: for a dough already made, when.
+  const addBake = attempt(async ({ start, set, mixed }) => {
     const c = calculate(kitchen(r), cal(r)); if (c.errors.length) return say(c.errors[0]);
-    // A dough that is already mixed: carry its start time into the log.
-    const mixed = weighed && startFrom !== 'feed' && startAt && new Date(startAt) <= new Date() ? new Date(startAt) : null;
     const b = {
-      id: uid(), date: localInput(mixed ?? Date.now()).slice(0, 10), recipe: kitchen(clone(r)),
+      id: uid(), date: localInput(mixed ?? (set ? start : Date.now())).slice(0, 10), recipe: kitchen(clone(r)),
       predicted: { peakH: c.peak.hours, bulkH: c.bulk.hours, rise: c.rise, fridgeRise: c.fridgeRise, cal: cal(r) },
       starter: clone(state.starters.find(s => s.id === r.starterId) ?? null),
-      planStart: new Date(feedTime(c, startFrom ?? (weighed ? 'mix' : 'feed'))).toISOString(),
-      times: mixed ? { mixed: mixed.toISOString() } : {}, actual: {}, ratings: {}, proofing: null, worked: '', didnt: '', next: '',
+      planStart: new Date(start).toISOString(), ...(set && { pin: { step: set.step, time: new Date(set.time).toISOString() } }),
+      times: mixed ? { mixed: new Date(mixed).toISOString() } : {}, actual: {}, ratings: {}, proofing: null, worked: '', didnt: '', next: '',
     };
     await api('PUT', `bakes/${b.id}`, b); state.bakes.push({ ...b, photos: [] }); location.hash = `#/bakes/${b.id}`;
   });
+  const startBake = () => {
+    const c = calculate(kitchen(r), cal(r)); if (c.errors.length) return say(c.errors[0]);
+    const { plan, t0, offset } = planned(r, c); if (!plan) return addBake({ start: t0 });
+    // A recipe only says a weekday and time, so ask which date. Suggest the last one for a dough already made, otherwise the first that leaves enough time.
+    const made = weighed && plan.step === 'mix', first = weekdayTime(plan.day, plan.time), now = Date.now();
+    if (weighed && (made || first - now > 3.5 * 864e5)) first.setDate(first.getDate() - 7);
+    if (!weighed) while (first - offset < now - 30 * 6e4) first.setDate(first.getDate() + 7);
+    const feeds = c.steps[0].key === 'levain' ? 'feed the levain' : 'start', note = h('p', { 'aria-live': 'polite' }), input = h('input', { type: 'datetime-local', required: true, value: localInput(first), oninput: () => check() });
+    const check = () => {
+      const time = Date.parse(input.value), start = time - offset, late = !weighed && start < Date.now() - 30 * 6e4;
+      note.className = late ? 'warn' : 'muted';
+      note.textContent = !time ? 'Enter a date and time.' : made ? time > Date.now() ? 'That hasn’t happened yet, so it’s planned rather than logged.' : 'This is logged as when you finished mixing.'
+        : late ? `To make that, you’d have had to ${feeds} by ${dated(start)}. Choose a later date, or start anyway and adjust the timeline.` : weighed ? `The levain would have been fed about ${dated(start)}.` : `You’ll need to ${feeds} by ${dated(start)}.`;
+    };
+    check();
+    const box = h('dialog', { className: 'ask', 'aria-labelledby': 'ask-title', onclose: () => box.remove() }, h('form', { onsubmit: e => {
+      e.preventDefault(); const time = Date.parse(input.value), log = made && time <= Date.now();
+      box.close(); addBake({ start: time - offset, mixed: log ? time : null, set: log ? null : { step: plan.step, time } });
+    } }, h('h2', { id: 'ask-title' }, 'Which date is this bake for?'), h('label', null, made ? 'When you finished mixing' : plan.step === 'mix' ? mixTitle(c) : SHORT[plan.step], input), note,
+      h('div', { className: 'row' }, h('button', { className: 'primary' }, weighed ? 'Log bake' : 'Start bake'), h('button', { type: 'button', onclick: () => box.close() }, 'Cancel'))));
+    document.querySelector('main').append(box); box.showModal();
+  };
   const nameField = field('Recipe name', r, 'name', { type: 'text', placeholder: 'e.g. Weekday country loaf', onchange: keepDraft });
   const lossField = field('Baking loss', r, 'bakeLoss', { unit: '%', onchange: update, hint: 'Water lost in the oven' });
   const fridgeField = field('Hours in the fridge', r, 'fridgeHours', { unit: 'h', min: 0, onchange: update, hint: 'Suggested 8–24' });
@@ -382,37 +404,41 @@ function calculatorView() {
         // a temperature difference, so it is converted without the 32° offset
         (() => { const o = { v: celsius() ? +((r.advanced.frictionF || 0) / 1.8).toFixed(2) : r.advanced.frictionF || 0 }; return field('Mixer friction', o, 'v', { unit: deg(), hint: '0 when mixing by hand', onchange: v => { r.advanced.frictionF = (v || 0) * (celsius() ? 1.8 : 1); update(); } }); })(),
         field('Rise target', r, 'riseTarget', { unit: '%', onchange: update, placeholder: 'Automatic', hint: 'Overrides the temperature-based target' }))))));
-  const tabs = calcTabs(form, h('div', null, schedule, results), flag);
+  const tabs = calcTabs(form, results, flag, schedule);
 
   update();
   return [
     h('div', { className: 'top' },
-      h('div', null, h('h1', null, r.name || 'New recipe'), h('p', { className: 'muted' }, weighed ? 'Enter what you weighed under Design. Recipe has the percentages and timing.' : 'Set up your dough under Design. Recipe has the weights, timeline and baking.')),
+      h('div', null, h('h1', null, r.name || 'New recipe'), h('p', { className: 'muted' }, weighed ? 'Enter what you weighed under Design. Recipe has the percentages and timing.' : 'Set up your dough under Design and watch the timeline change. Recipe has the weights, timing and baking.')),
       h('div', { className: 'row' },
         h('button', { onclick: () => openDraft(blankDraft(r.mode)) }, 'New'),
         r.id && h('button', { onclick: () => { const c = clone(r); delete c.id; c.name += ' (copy)'; openDraft(c); } }, 'Duplicate'),
         h('button', { onclick: save }, 'Save recipe'), h('button', { className: 'primary', onclick: startBake }, weighed ? 'Log this bake' : 'Start a bake'))),
-    h('div', { className: 'calc' }, tabs.bar, tabs.panels),
+    h('div', { className: 'calc' }, tabs.top, tabs.panels),
   ];
 }
-/** The calculator's two tabs: what you enter, and what it works out. Both stay up to date, and only the recipe prints. */
-function calcTabs(design, recipe, flag) {
+/** The calculator's two tabs, under its timeline: what you enter, and what it works out. Both stay up to date, and only the recipe prints. */
+function calcTabs(design, recipe, flag, schedule) {
   const list = [['design', 'Design', design], ['recipe', 'Recipe', recipe]].map(([key, name, body]) => ({ key,
     tab: h('button', { type: 'button', role: 'tab', id: `tab-${key}`, 'aria-controls': `panel-${key}`, onclick: () => show(key) }, name, key === 'recipe' && flag),
     panel: h('div', { role: 'tabpanel', id: `panel-${key}`, className: 'tab-panel', 'aria-labelledby': `tab-${key}` }, body) }));
   const bar = h('div', { className: 'tabs', role: 'tablist', 'aria-label': 'Calculator', onkeydown: e => {
     if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
     const next = list.find(x => x.key !== calcTab); show(next.key); next.tab.focus();
-  } }, list.map(x => x.tab)), panels = h('div', null, list.map(x => x.panel));
+  } }, list.map(x => x.tab)), panels = h('div', null, list.map(x => x.panel)), top = h('div', { className: 'calc-top' }, schedule, bar);
+  // The tabs stay in view while scrolling, and so does the timeline itself (not the boxes above it) where there's room for it.
+  const roomy = matchMedia('(min-width: 861px) and (min-height: 700px)');
+  const stick = () => { const first = roomy.matches ? schedule.querySelector('.timeline') : bar; top.style.top = `${Math.min(0, top.getBoundingClientRect().top - first.getBoundingClientRect().top)}px`; };
+  new ResizeObserver(stick).observe(top); roomy.onchange = stick;
   const draw = () => { for (const { key, tab, panel } of list) { const on = key === calcTab; tab.setAttribute('aria-selected', on); tab.tabIndex = on ? 0 : -1; panel.hidden = !on; } };
   const show = key => {
     if (key === calcTab) return;
     keepTab(key); draw();
     // The bar stays in view while scrolling, so start the other tab from its top.
-    const top = panels.getBoundingClientRect().top - bar.offsetHeight; if (top < 0) scrollBy(0, top);
+    const over = panels.getBoundingClientRect().top - bar.getBoundingClientRect().bottom; if (over < 0) scrollBy(0, over);
   };
   draw();
-  return { bar, panels, show };
+  return { top, panels, show };
 }
 
 const inside = k => `${temp(k.internalF[0]).replace(/°.$/, '')}–${temp(k.internalF[1])}`;
@@ -536,14 +562,32 @@ let openPop = null;
 addEventListener('pointerdown', e => { if (openPop && !openPop.panel.contains(e.target)) openPop.close(); });
 
 // --- Schedule timeline ------------------------------------------------------
-const SHORT = { levain: 'Feed levain', autolyse: 'Autolyse', mix: 'Mix and knead dough', folds: 'Stretch and fold', foldsEnd: 'Last fold', fridge: 'Into fridge', shape: 'Shape', proof: 'Final proof', bake: 'Bake' };
+const SHORT = { levain: 'Feed levain', autolyse: 'Autolyse', mix: 'Mix and knead dough', folds: 'Stretch and fold', foldsEnd: 'Last fold', fridge: 'Into fridge', shape: 'Shape', proof: 'Final proof', bake: 'Bake', ready: 'Bread ready' };
 const wait = hrs => hrs < 1 ? `${Math.round(hrs * 60)} min` : `${rough(hrs)} h`;
 
-const mixOffset = c => c.steps.find(s => s.key === 'mix').at;
-const feedTime = (c, from) => new Date(startAt ?? Date.now()).getTime() - (from === 'mix' ? mixOffset(c) * 36e5 : 0);
+const WEEKDAYS = Array.from({ length: 7 }, (_, i) => new Date(2023, 0, 1 + i).toLocaleDateString([], { weekday: 'long' })); // that day was a Sunday
+/** The next time it's this weekday (0 is Sunday) and time ("18:00"). */
+function weekdayTime(day, time) {
+  const d = new Date(), [hr, min] = time.split(':').map(Number);
+  d.setDate(d.getDate() + (day - d.getDay() + 7) % 7); d.setHours(hr, min, 0, 0);
+  if (d < Date.now()) d.setDate(d.getDate() + 7);
+  return d;
+}
+const offsetOf = (c, step) => (step === 'ready' ? c.ready.at : c.steps.find(s => s.key === step)?.at ?? NaN) * 36e5;
+/** When a recipe's steps fall. r.schedule {step, day, time} sets one of them; without it, work starts now. t0 is when the levain is fed. */
+function planned(r, c) {
+  const plan = r.schedule?.time && !isNaN(offsetOf(c, r.schedule.step)) ? r.schedule : null, offset = offsetOf(c, plan?.step ?? (r.mode === 'weights' ? 'mix' : 'levain'));
+  return { plan, offset, t0: (plan ? +weekdayTime(plan.day, plan.time) : Date.now()) - offset };
+}
+const readyText = (coolH, rye) => `Baked, then cooled for ${dur(coolH)} before cutting. ${rye ? 'Mostly-rye bread needs the whole day.' : 'If you’re in a hurry, 1 h is the least it needs.'}`;
 const isCold = (key, r) => key === 'fridge' || (key === 'proof' && r.proof === 'cold');
 
-/** The timeline itself. head: elements above it; draw(steps) renders {key, time, title, info, cold, state, note, unset, brief, edit, pick}; edit(iso or null) saves a time, pick() runs when a point is selected, brief leaves info out of the popup. */
+/** The timeline itself. head: elements above it; draw(steps) renders {key, time, title, info, cold, state, note, unset, brief, pinned, unmet, gap, when, edit, pin, week, pick}.
+ * edit(iso or null) logs a time and pin(iso or null) plans around one; week({day, time} or null) plans around a weekday instead.
+ * pick() runs when a point is selected, brief leaves info out of the popup, unmet is a plan that couldn't be used,
+ * gap replaces the wait shown before the point, and when is how its time reads. */
+const dayTime = (v, onchange = () => {}) => [select('Day', v, 'day', Object.fromEntries(WEEKDAYS.map((d, i) => [i, d])), onchange),
+  h('label', null, 'Time', h('input', { type: 'time', required: true, value: v.time, oninput: e => { v.time = e.target.value; if (v.time) onchange(); } }))];
 function timelinePanel(head) {
   const line = h('ol', { className: 'timeline' }), printed = h('ol', { className: 'steps' });
   const pop = h('div', { className: 'pop', id: 'step-info', hidden: true });
@@ -555,7 +599,7 @@ function timelinePanel(head) {
     if (open !== btn) close();
     clearTimeout(timer); open = btn;
     btn.setAttribute('aria-expanded', 'true'); btn.setAttribute('aria-describedby', pop.id);
-    pop.replaceChildren(...[h('strong', null, step.title), !step.unset && h('time', null, [step.note, clock(step.time)].filter(Boolean).join(' ')), !step.brief && h('p', null, step.info), step.edit && editor(btn, step)].filter(Boolean));
+    pop.replaceChildren(...[h('strong', null, step.title), !step.unset && h('time', null, [step.note, step.when ?? clock(step.time)].filter(Boolean).join(' ')), !step.brief && h('p', null, step.info), (step.edit || step.pin || step.week) && editor(btn, step)].filter(Boolean));
     openPop = { panel, close };
     pop.hidden = false;
     // Sit under the point, but stay inside the panel; the arrow still marks the point.
@@ -565,11 +609,19 @@ function timelinePanel(head) {
     pop.style.setProperty('--arrow', `${Math.max(14, Math.min(x - left, pop.offsetWidth - 14))}px`);
   };
   const editor = (btn, step) => {
-    const input = h('input', { type: 'datetime-local', required: true, value: localInput(step.time) });
-    const save = v => { const i = [...line.children].indexOf(btn.parentElement); step.edit(v); line.children[i]?.querySelector('button').focus({ preventScroll: true }); close(); };
-    return h('form', { onsubmit: e => { e.preventDefault(); save(new Date(input.value).toISOString()); } }, h('label', null, 'Time', input),
-      h('div', { className: 'row' }, h('button', null, step.logged ? 'Change' : 'Log this time'), h('button', { type: 'button', onclick: () => save(new Date().toISOString()) }, 'Now'),
-        step.logged && h('button', { type: 'button', onclick: () => save(null) }, 'Clear')));
+    const done = f => { const i = [...line.children].indexOf(btn.parentElement); f(); line.children[i]?.querySelector('button').focus({ preventScroll: true }); close(); };
+    const button = (text, f) => h('button', { type: 'button', onclick: () => done(f) }, text);
+    if (step.week) {
+      const at = new Date(step.time), v = { day: String(at.getDay()), time: localInput(at).slice(11) };
+      return h('form', { onsubmit: e => { e.preventDefault(); done(() => step.week({ day: +v.day, time: v.time })); } }, h('div', { className: 'day-time' }, dayTime(v)),
+        h('div', { className: 'row' }, h('button', null, 'Plan around this'), step.pinned && button('Remove plan', () => step.week(null))));
+    }
+    const input = h('input', { type: 'datetime-local', required: true, value: localInput(step.time) }), iso = () => new Date(input.value).toISOString();
+    return h('form', { onsubmit: e => { e.preventDefault(); done(() => (step.edit ?? step.pin)(iso())); } }, h('label', null, 'Time', input),
+      h('div', { className: 'row' }, step.edit && h('button', null, step.logged ? 'Change' : 'Log this time'), step.edit && button('Now', () => step.edit(new Date().toISOString())),
+        step.logged && button('Clear', () => step.edit(null)),
+        step.pin && !step.logged && h('button', { type: step.edit ? 'button' : 'submit', onclick: step.edit && (() => { if (input.reportValidity()) done(() => step.pin(iso())); }) }, 'Plan for this time'),
+        step.pin && !step.logged && (step.pinned || step.unmet) && button('Remove plan', () => step.pin(null))));
   };
   pop.addEventListener('focusin', () => { clearTimeout(timer); pinned = true; });
   const closeSoon = () => { if (!pinned) { clearTimeout(timer); timer = setTimeout(close, 180); } };
@@ -589,30 +641,49 @@ function timelinePanel(head) {
         onpointerleave: closeSoon,
         onfocus: () => { if (btn.matches(':focus-visible')) show(btn, s); },
         onclick: e => { if (open === btn && pinned) return close(); s.pick?.(); show(btn, s); pinned = true; if (!e.detail) pop.querySelector('input')?.focus(); }, // detail 0: opened from the keyboard
-      }, h('span', { className: 'dot' }), h('strong', null, s.label ?? (s.cold && s.key === 'proof' ? 'Refrigerate' : SHORT[s.key])), h('time', null, s.unset ? 'No time yet' : clock(s.time)), s.state && h('span', { className: 'state' }, s.state));
+      }, h('span', { className: 'dot' }), h('strong', null, s.label ?? (s.cold && s.key === 'proof' ? 'Refrigerate' : SHORT[s.key])), h('time', null, s.unset ? 'No time yet' : s.when ?? clock(s.time)), s.state && h('span', { className: 'state' }, s.state));
       const next = steps[i + 1];
-      return h('li', { className: [s.cold && 'cold', s.done && 'done', s.wrong && 'wrong', s.next && 'next', next && 'done' in s && !next.done && 'ahead'].filter(Boolean).join(' ') }, next && !s.unset && next.time > s.time && h('span', { className: 'wait' }, wait((next.time - s.time) / 36e5) + (s.cold ? ' chill' : '')), btn);
+      return h('li', { className: [s.cold && 'cold', s.pinned && 'pinned', s.done && 'done', s.wrong && 'wrong', s.next && 'next', next && 'done' in s && !next.done && 'ahead'].filter(Boolean).join(' ') }, next && !s.unset && next.time > s.time && h('span', { className: 'wait' }, next.gap ?? wait((next.time - s.time) / 36e5) + (s.cold ? ' chill' : '')), btn);
     }));
-    printed.replaceChildren(...steps.map(s => h('li', null, h('time', null, clock(s.time)), h('div', null, h('strong', null, s.title), h('p', null, s.info)))));
+    printed.replaceChildren(...steps.map(s => h('li', null, h('time', null, s.when ?? clock(s.time)), h('div', null, h('strong', null, s.title), h('p', null, s.info)))));
   };
   panel.append(h('div', { className: 'schedule-head' }, head), line, pop, printed);
   return { panel, draw };
 }
 
+/** The calculator's timeline. A recipe isn't for a date, so it works in weekdays. */
 function schedulePanel(r) {
-  const c = calculate(kitchen(r), cal(r));
-  if (c.errors.length) return [];
-  const from = { v: startFrom ?? (r.mode === 'weights' ? 'mix' : 'feed') };
-  const { panel, draw: drawSteps } = timelinePanel([h('h2', null, 'Schedule'),
-      select('Start from when', from, 'v', { feed: 'I feed the levain', mix: 'the dough is mixed and kneaded' }, v => { startFrom = v; draw(); }),
-      h('label', null, 'At', h('input', { type: 'datetime-local', value: localInput(startAt ?? Date.now()), oninput: e => { startAt = e.target.value || null; draw(); } }))]);
+  const weighed = r.mode === 'weights', v = { step: weighed ? 'mix' : 'ready', day: '0', time: '' }, boxes = h('div', { className: 'plan-by' }), hint = h('p', { className: 'muted' });
+  const { panel, draw: drawSteps } = timelinePanel([h('h2', null, 'Timeline'), boxes]);
+  panel.append(hint);
+  const set = plan => { if (plan) r.schedule = plan; else { delete r.schedule; v.step = weighed ? 'mix' : 'ready'; } keepDraft(); draw(); };
+  let steps = '';
+  const fromBoxes = () => set({ step: v.step, day: +v.day, time: v.time });
   function draw() {
-    const text = stepText(c, r), mixed = from.v === 'mix', t0 = feedTime(c, from.v);
-    if (mixed) text.mix = [mixTitle(c), 'Count bulk time from when you finish.'];
-    drawSteps(c.steps.filter(s => !mixed || s.at >= mixOffset(c)).map(s => ({ key: s.key, time: t0 + s.at * 36e5, label: s.key === 'mix' ? mixTitle(c) : null, title: text[s.key][0], info: text[s.key][1], cold: isCold(s.key, r) })));
+    const c = calculate(kitchen(r), cal(r)), bad = c.errors.length > 0;
+    // Keep the last timeline up while something is being retyped, so the page doesn't jump.
+    panel.classList.toggle('stale', bad); boxes.hidden = bad && !steps;
+    if (bad) { hint.textContent = steps ? 'The timeline will update once the recipe is complete.' : 'The timeline appears here once the recipe is complete.'; return; }
+    const { plan, t0 } = planned(r, c), text = stepText(c, r), fromMix = weighed && (!plan || plan.step === 'mix'), at = k => t0 + offsetOf(c, k);
+    if (fromMix) text.mix = [mixTitle(c), 'Count bulk time from when you finish.'];
+    const shown = [...c.steps.filter(s => !fromMix || offsetOf(c, s.key) >= offsetOf(c, 'mix')).map(s => s.key), 'ready'];
+    text.ready = ['Bread ready', readyText(c.ready.coolH, c.rye >= 50)];
+    // Past a week, weekdays come round again, so number the days as well.
+    const midnight = t => new Date(t).setHours(0, 0, 0, 0), dayNo = t => Math.round((midnight(t) - midnight(at(shown[0]))) / 864e5) + 1, long = dayNo(at('ready')) > 7;
+    drawSteps(shown.map(k => ({ key: k, time: at(k), label: k === 'mix' ? mixTitle(c) : null, title: text[k][0], info: text[k][1], cold: isCold(k, r), pinned: plan?.step === k, when: long ? `Day ${dayNo(at(k))}, ${clock(at(k))}` : null, state: plan?.step === k ? 'Planned' : '',
+      gap: k === 'ready' ? `${wait(c.ready.bakeH + c.ready.coolH)} bake, cool` : null, week: x => set(x && { step: k, ...x }) })));
+    if (plan) v.step = plan.step; else if (!shown.includes(v.step)) v.step = 'ready';
+    const when = new Date(at(v.step)); v.day = String(when.getDay()); v.time = plan?.time ?? localInput(when).slice(11);
+    const key = ['levain', ...shown].join(), names = Object.fromEntries([...new Set(['ready', ...c.steps.map(s => s.key)])].map(k => [k, k === 'mix' ? mixTitle(c) : SHORT[k]]));
+    // Leave the boxes alone while one is being used.
+    if (key !== steps || !boxes.contains(document.activeElement)) { steps = key; boxes.replaceChildren(select('Plan around', v, 'step', names, pickStep), ...dayTime(v, fromBoxes)); }
+    else { const [, d] = boxes.querySelectorAll('select'), t = boxes.querySelector('input'); if (document.activeElement !== d) d.value = v.day; if (document.activeElement !== t) t.value = v.time; }
+    hint.replaceChildren(...(plan ? ['Everything else is timed around ', h('strong', null, `${names[plan.step]}, ${clock(at(plan.step))}`), '. ', h('button', { type: 'button', className: 'link', onclick: () => set(null) }, weighed ? 'Clear' : 'Start now instead')]
+      : [weighed ? 'Assumes you’ve just mixed it. Set a day and time above, or select any point.' : 'This is the soonest it could be ready if you start now. Set when you want the bread, or select any point to plan around it.']));
   }
-  draw();
-  return [panel];
+  // Choosing another step keeps the timeline where it is, and holds that step still from now on.
+  const pickStep = () => { const c = calculate(kitchen(r), cal(r)); if (c.errors.length) return; const when = new Date(planned(r, c).t0 + offsetOf(c, v.step)); set({ step: v.step, day: when.getDay(), time: localInput(when).slice(11) }); };
+  return { panel, draw };
 }
 
 // --- Recipes ----------------------------------------------------------------
@@ -792,7 +863,7 @@ function bakeView(id) {
   // One section per group of ingredients, plus the bake. The one that's next opens by itself, unless another point on the timeline is selected.
   // chosen: sections opened (true) or closed (false) by their heading. selected: the section of the selected point, or the point's own key if it has none.
   const sections = {}, chosen = new Map();
-  let timeline = null, current, selected = null, justSelected = false;
+  let timeline = null, current, selected = null, justSelected = false, dateField;
   const stage = (key, name, ...body) => {
     const gist = h('span', { className: 'gist' }), badge = h('span', { className: 'badge' });
     const el = h('details', { className: 'panel stage' }, h('summary', { onclick: e => { e.preventDefault(); chosen.set(key, !el.open); if (selected === key) selected = null; syncStages(); } }, h('h2', null, name), gist, badge), h('div', { className: 'stage-body' }, body));
@@ -848,21 +919,42 @@ function bakeView(id) {
     timeline = tl; syncStages(); drawFolds();
     if (!tl) { plan.draw([]); planNote.textContent = 'This bake’s recipe can’t be calculated, so there is no timeline.'; return; }
     const m = asMade(b), before = stepText(tl.plan, m), after = stepText(tl.live, m);
-    plan.draw(tl.steps.map(s => {
+    const pin = (step, time) => {
+      const starts = () => { const s = bakeTimeline(b, b.predicted.cal)?.steps; return s && !s.some(x => x.logged) ? localInput(s[0].time).slice(0, 10) : null; }, was = starts();
+      if (time) b.pin = { step, time }; else delete b.pin;
+      // Before anything is logged the whole bake moves, so its date does too, unless it was changed by hand.
+      if (was && b.date === was) dateField.querySelector('input').value = b.date = starts();
+      change();
+    }, baked = tl.steps.at(-1).logged;
+    plan.draw([...tl.steps.map(s => {
       const [title, info] = (['levain', 'autolyse', 'mix'].includes(s.key) ? before : after)[s.key], field = STEP_TIME[s.key];
-      return { ...s, label: s.key === 'mix' ? mixTitle(tl.plan) : null, title, info, unset: tl.unanchored, cold: isCold(s.key, r), note: s.logged ? 'Logged' : 'Estimated',
+      return { ...s, label: s.key === 'mix' ? mixTitle(tl.plan) : null, title, info, unset: tl.unanchored, cold: isCold(s.key, r), note: s.logged ? 'Logged' : s.pinned ? 'Planned' : 'Estimated', when: dated(s.time),
         wrong: tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]),
-        state: tl.unanchored ? '' : tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]) ? 'Check time' : s.logged ? 'Logged' : s.next ? 'Next' : s.done ? '' : 'Estimated',
+        state: tl.unanchored ? '' : tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]) ? 'Check time' : s.logged ? 'Logged' : s.pinned ? 'Planned' : s.next ? 'Next' : s.done ? '' : 'Estimated',
         brief: Boolean(sections[s.key]), // its section has the details; the last fold shares one, so it keeps its own
         pick: () => selectPoint(s.key === 'foldsEnd' ? 'folds' : s.key),
-        edit: v => { b.times[field] = v; if (s.key === 'mix') delete b.times.knead; change(); } };
-    }));
-    planNote.replaceChildren(...(tl.outOfOrder ? orderNote(tl) : [note(tl)]));
-    planNote.className = tl.outOfOrder ? 'error' : 'muted';
+        edit: v => { b.times[field] = v; if (s.key === 'mix') delete b.times.knead; change(); }, pin: t => pin(s.key, t), unmet: b.pin?.step === s.key };
+    }), { key: 'ready', time: tl.ready.time, when: dated(tl.ready.time), title: 'Bread ready', info: readyText(tl.ready.coolH, tl.live.rye >= 50), unset: tl.unanchored, pinned: tl.ready.pinned,
+      note: tl.ready.pinned ? 'Planned' : 'Estimated', state: tl.unanchored ? '' : tl.ready.pinned ? 'Planned' : baked && tl.ready.time <= Date.now() ? '' : 'Estimated', done: baked && tl.ready.time <= Date.now(),
+      gap: `${wait((tl.ready.time - tl.steps.at(-1).time) / 36e5)} bake, cool`, pick: () => selectPoint('ready'), pin: baked ? null : t => pin('ready', t), unmet: b.pin?.step === 'ready' }]);
+    const fit = !tl.outOfOrder && pinNote(tl);
+    planNote.replaceChildren(...(tl.outOfOrder ? orderNote(tl) : [!fit?.warn && note(tl), fit && ` ${fit.text}`].filter(Boolean)));
+    planNote.className = tl.outOfOrder ? 'error' : fit?.warn ? 'warn' : 'muted';
   };
   const note = tl => tl.unanchored ? 'Select any point to set its time, and the rest fill in around it.'
       : tl.measured ? `Bulk and proof estimates use your measured dough temperature, ${temp(tl.measured)}.` : 'Select a point to log or change its time. The estimates change based on these updates.';
-    ;
+  /** What planning for a set time does to the dough, and whether it's a problem. */
+  const pinNote = tl => {
+    const p = tl.pin; if (!p) return null;
+    const name = k => k === 'mix' ? mixTitle(tl.plan) : SHORT[k], set = `${name(p.step)} is planned for ${dated(p.time)}`;
+    if (p.late) return { warn: true, text: `${set}, but that’s before a step you’ve already logged, so it isn’t used. Plan a later time.` };
+    if (p.missed) return { warn: true, text: `${set}. To make that, you’d have had to ${tl.steps[0].key === 'levain' ? 'feed the levain' : 'start'} by ${dated(p.missed)}. Plan a later time, or log your steps as you go.` };
+    if (p.soonest) return { warn: true, text: `${set}, but the dough won’t be ready by then, so the timeline shows the usual estimates. The soonest would be about ${dated(p.soonest)}.` };
+    const g = p.gap, off = g ? g.haveH - g.needH : 0;
+    if (!g || Math.abs(off) < 0.25) return { text: `${set}.` };
+    if (g.chill) return { warn: g.haveH < 8 || g.haveH > 48, text: `${set}, which gives the dough ${dur(g.haveH)} in the fridge instead of ${dur(g.needH)}.${g.haveH < 8 ? ' That’s short, as 8 h or more is usual.' : g.haveH > 48 ? ' That’s long. Past about 48 h, dough can turn slack and very sour.' : ''}` };
+    return { warn: true, text: `${set}. That leaves ${dur(g.haveH)} between ${name(g.from)} and ${name(g.to)}, ${dur(Math.abs(off))} ${off < 0 ? 'less' : 'more'} than estimated. ${off < 0 ? 'Ferment somewhere warmer, or plan a later time.' : 'Ferment somewhere cooler, or plan an earlier time.'}` };
+  };
   const orderNote = tl => {
     const [first, second] = tl.outOfOrder.map(k => tl.steps.find(s => s.key === k)), said = s => `${SHORT[s.key]} (${clock(s.time)})`;
     const text = `${said(second)} is logged before ${said(first)}. `;
@@ -979,9 +1071,9 @@ function bakeView(id) {
       }) }, 'Delete bake')),
     h('section', { className: 'panel' }, h('div', { className: 'fields wide' },
       field('Bake name', b, 'name', { type: 'text', placeholder: r.name || 'Untitled recipe', hint: recipeName(b) ? `Recipe: ${recipeName(b)}. Leave blank to use its name.` : null, onchange: () => { title.textContent = bakeName(b); change(); } }),
-      field('Bake date', b, 'date', { type: 'date', required: true, onchange: v => { if (!v) b.date = localInput(Date.now()).slice(0, 10); change(); } }))),
+      dateField = field('Bake date', b, 'date', { type: 'date', required: true, onchange: v => { if (!v) b.date = localInput(Date.now()).slice(0, 10); change(); } }))),
     schedule,
-    h('p', { className: 'muted' }, 'The next step’s section opens by itself, and The verdict opens once you log the bake. Select any section, or its point on the timeline, to open it. Under Used, anything left blank counts as planned.'), usedError,
+    h('p', { className: 'muted' }, 'The next step’s section opens by itself, and The verdict opens once you log the bake. Select any section, or its point on the timeline, to open it. To fit the bake to your day, select a point and choose Plan for this time. Under Used, anything left blank counts as planned.'), usedError,
     stages,
   ];
 }

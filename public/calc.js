@@ -484,7 +484,7 @@ export function calculate(r, calibration = { bulk: 1, levain: 1, bulkN: 0, levai
     levain: { weight: levain, flour: levainFlour, water: levainWater, ...made, recorded: made !== plan, hydration: lh * 100, flourName: lf.name },
     prefermentedPct: levainFlour / totalFlour * 100, protein, whole, rye,
     comfortableHydration: [lowH, lowH + 10],
-    peak, bulk, rise, roomProof, bake, fridgeRise, fridgeHours, autolyseMin, autolyseHydration, waterTempF, folds, steps,
+    peak, bulk, rise, roomProof, bake, fridgeRise, fridgeHours, autolyseMin, autolyseHydration, waterTempF, folds, steps, ready: readyAfter(steps, bake, rye),
   };
 }
 
@@ -595,6 +595,12 @@ export const STEP_TIME = { levain: 'fed', autolyse: 'autolyse', mix: 'mixed', fo
 const PASSES = ['autolyse', 'folds'];
 const ORDER = ['levain', 'autolyse', 'mix', 'folds', 'foldsEnd', 'fridge', 'shape', 'proof', 'bake'];
 
+/** When the bread can be cut: baked (the middle of its range), then cooled for 2 h, or a day for mostly rye. Hours, counted like the steps. */
+function readyAfter(steps, bake, rye) {
+  const bakeH = (bake.low + bake.high) / 120, coolH = rye >= 50 ? 24 : 2;
+  return { at: steps.find(s => s.key === 'bake').at + bakeH + coolH, bakeH, coolH };
+}
+
 /** The first pair of logged steps in the wrong order, as [earlier step, later step], or null. */
 function clash(T) {
   const logged = ORDER.filter(k => T[k] != null), i = logged.findIndex((k, n) => n && T[k] < T[logged[n - 1]]);
@@ -630,6 +636,8 @@ export function suggestTimeFix(T, planned) {
  * Timeline for a logged bake: logged times where there are any, estimates around them.
  * A measured dough temperature replaces the planned one from mixing onward.
  * unanchored: nothing says when the bake happened, so the times are placeholders.
+ * b.pin {step, time} plans one step, or 'ready', for a set time. With nothing logged, every step moves with it. After that the dough
+ * sets the pace, so the fridge time changes to fit (or, without one, the wait before that step). Logged steps never move.
  */
 export function bakeTimeline(b, calibration, now = Date.now()) {
   const made = asMade(b), plan = calculate(made, calibration);
@@ -641,7 +649,7 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
   T.mixed ??= T.knead; // kneading used to be logged on its own
   for (const k of ['mixed', 'knead']) if (k === 'knead' || T[k] == null) delete T[k];
   if (b.levainPeak === 'early') delete T.peaked; // it never got there
-  const unanchored = !b.planStart && !Object.keys(T).length;
+  const started = Object.keys(T).length > 0, unanchored = !b.planStart && !b.pin && !started;
   const start = b.planStart ? Date.parse(b.planStart) : new Date(`${b.date}T08:00`).getTime() || now;
 
   const at = (c, k) => c.steps.find(s => s.key === k).at * 36e5;
@@ -674,6 +682,26 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
   t.bake = (T.proof ?? t.proof) + gap(live, 'proof', 'bake');
 
   const keys = plan.steps.map(s => s.key);
+  const readyMs = ((b.actual?.bakeMin > 0 ? b.actual.bakeMin / 60 : live.ready.bakeH) + live.ready.coolH) * 36e5;
+  let pin = null;
+  if (b.pin) {
+    const key = b.pin.step === 'ready' ? 'bake' : b.pin.step, time = Date.parse(b.pin.time), i = keys.indexOf(key), last = keys.findLastIndex(k => T[STEP_TIME[k]] != null);
+    const goal = time - (b.pin.step === 'ready' ? readyMs : 0);
+    if (i > last && goal) {
+      pin = { step: b.pin.step, time, late: started && goal < Math.max(...Object.values(T)) };
+      if (!pin.late) {
+        // The first step that moves: everything from it on keeps its spacing.
+        const chill = keys.indexOf(cold ? 'fridge' : b.recipe.proof === 'cold' ? 'proof' : ''), flex = chill >= 0 && chill < i && last <= chill;
+        const first = !started ? 0 : Math.max(last + 1, flex ? chill + 1 : key === 'mix' && keys.includes('autolyse') ? keys.indexOf('autolyse') : key === 'proof' ? keys.indexOf('shape') : i);
+        const by = goal - t[key], before = first && (T[STEP_TIME[keys[first - 1]]] ?? t[keys[first - 1]]);
+        if (first) pin.gap = { from: keys[first - 1], to: keys[first], needH: (t[keys[first]] - before) / 36e5, haveH: (t[keys[first]] + by - before) / 36e5, chill: flex && first === chill + 1 };
+        // Sooner than the dough can get there: leave the estimates alone, and say when it could be.
+        if (pin.gap?.haveH < 0) pin.soonest = time + (pin.gap.chill ? Math.min(8, pin.gap.needH) - pin.gap.haveH : pin.gap.needH - pin.gap.haveH) * 36e5;
+        else for (const k of keys.slice(first)) t[k] += by;
+        if (!started && t[keys[0]] < now - 15 * 6e4) pin.missed = t[keys[0]];
+      }
+    }
+  }
   const steps = keys.map(key => ({ key, time: T[STEP_TIME[key]] ?? t[key], logged: T[STEP_TIME[key]] != null }));
   let limit = Infinity;
   for (const s of [...steps].reverse()) { if (!s.logged) s.time = Math.min(s.time, limit); limit = Math.min(limit, s.time); }
@@ -689,7 +717,10 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
   const outOfOrder = clash(byStep);
   const planned = Object.fromEntries(live.steps.map(s => [s.key, s.at * 36e5]));
   const fix = outOfOrder && suggestTimeFix(byStep, planned);
-  return { steps, plan, live, measured: useMeasured && measured !== plan.tempF ? measured : null, outOfOrder, fix, unanchored };
+  const held = pin && !pin.late && !pin.soonest;
+  if (held && pin.step !== 'ready') steps.find(s => s.key === pin.step).pinned = true;
+  const ready = { time: steps.at(-1).time + readyMs, pinned: Boolean(held) && pin.step === 'ready', coolH: live.ready.coolH };
+  return { steps, ready, pin, plan, live, measured: useMeasured && measured !== plan.tempF ? measured : null, outOfOrder, fix, unanchored };
 }
 
 /**

@@ -69,7 +69,13 @@ npm test
 
 ## Design and Recipe
 
-The calculator has two tabs. **Design** holds everything you choose: the flour, water, levain, temperatures, folds and oven. **Recipe** holds what that works out to: the timeline, the weights for each stage, timing and baking. Recipe updates as you change Design, and its tab shows when something needs fixing or has a warning. Printing always prints the recipe.
+The calculator has a timeline at the top and two tabs below it. **Design** holds everything you choose: the flour, water, levain, temperatures, folds and oven. **Recipe** holds what that works out to: the weights for each stage, timing and baking. The timeline and Recipe update as you change Design, and its tab shows when something needs fixing or has a warning. Printing always prints the recipe.
+
+## Planning when the bread is ready
+
+Set the day and time you want the bread, and the calculator's timeline works back to when to feed the levain. Ready means baked and cooled for 2 hours, or a day for mostly-rye bread. To fit another step to your day, choose it under Plan around, or select its point. A recipe only keeps a weekday and time, and numbers the days if it runs past a week. Starting a bake asks for the date, and suggests the first one that leaves enough time. Choose any date, however far ahead, or in the past for a dough you've already made.
+
+On a bake's page, select any point and choose **Plan for this time** to set a date and time for it. Before you've logged anything, the whole timeline moves. After that, logged steps stay put and the time in the fridge changes to fit. A note tells you if the plan is too tight or too long for the dough.
 
 ## Two ways to enter a dough
 
