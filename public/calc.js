@@ -33,7 +33,7 @@ export const defaultRecipe = () => ({
   goals: null, // {levainH, bulkH}: work the levain out from these times
   knead: 'hand', // or 'mixer'
   folds: { count: 4, everyMin: 30 }, // stretch and fold sets, the first one everyMin after kneading
-  oven: { tempF: null, vessel: 'covered' }, // tempF is the sea-level, no-fan temperature; null means 450
+  oven: { tempF: null, vessel: 'covered' }, // no-fan temperatures. hereF: in this kitchen, used as it is. tempF: from a sea-level recipe, adjusted for altitude. Neither means 450 at sea level
   mixins: [],
   advanced: { targetDoughTempF: null, flourTempF: null, levainTempF: null, frictionF: 0 },
   notes: '',
@@ -102,13 +102,14 @@ export const DEFAULT_OVEN_F = 450;
  * - Time: 43 min for 900 g of dough at 450°F, a rule of thumb, scaled by weight^(2/3) and by the gap between
  *   the oven and the boiling point. At altitude this falls between King Arthur (17-27% shorter) and
  *   The Perfect Loaf (no shorter once the oven is hotter).
+ * - hereF: the baker's own temperature for their altitude, without a fan. Replaces the sea-level one.
  * - setF: what the oven's dial is really set to, with the fan on if it has one. Replaces the suggested setting.
  * - Inside: lean bread is done 2-7°F below boiling, which is the usual 205-210°F at sea level.
  */
-export function bakePlan({ doughG, altitudeFt = 0, convection = false, seaLevelF = DEFAULT_OVEN_F, vessel = 'covered', setF = null }) {
+export function bakePlan({ doughG, altitudeFt = 0, convection = false, seaLevelF = DEFAULT_OVEN_F, hereF = null, vessel = 'covered', setF = null }) {
   const boil = boilingF(altitudeFt);
-  const extra = setF != null || altitudeFt < 3000 ? 0 : Math.round((15 + Math.min(10, (altitudeFt - 3000) / 200)) / 5) * 5;
-  const equivalentF = setF != null ? setF + (convection ? 25 : 0) : seaLevelF + extra;
+  const extra = setF != null || hereF != null || altitudeFt < 3000 ? 0 : Math.round((15 + Math.min(10, (altitudeFt - 3000) / 200)) / 5) * 5;
+  const equivalentF = setF != null ? setF + (convection ? 25 : 0) : hereF ?? seaLevelF + extra;
   const minutes = 43 * (doughG / 900) ** (2 / 3) * (DEFAULT_OVEN_F - 212) / (equivalentF - boil);
   return {
     stillF: equivalentF, ovenF: equivalentF - (convection ? 25 : 0), extraF: extra, convection, vessel, altitudeFt, boilF: boil,
@@ -302,13 +303,14 @@ export function recipeFromBake(b, lessons = []) {
     if (changes.some(x => x.key === 'loafWeight')) r.weightMode = 'dough'; // what was weighed out is always dough
   }
   if (lessons.length) r = applyChanges(r, lessons);
-  // Recipes keep the sea-level temperature for a conventional oven, so undo the fan and altitude.
+  // Recipes keep the temperature for a conventional oven, so undo the fan.
   const from = calculate(plan).bake, to = calculate(made).bake, { setF, ...oven } = { ...plan.oven, ...made.oven };
-  if (setF != null && from && to) { const seaLevelF = to.stillF - from.extraF; if (ovenInRange(seaLevelF)) oven.tempF = seaLevelF; }
+  const hotter = setF != null && from && to && to.stillF !== from.stillF && ovenInRange(to.stillF);
+  if (hotter) { oven.hereF = to.stillF; oven.tempF = null; }
   // The kitchen's altitude and oven type are settings, not part of a recipe.
   const { id, updated, history, altitudeFt, convection, ...recipe } = { ...r, oven };
   return { recipe: JSON.parse(JSON.stringify(recipe)), changes: recipeChanges(plan, recipe, true),
-    oven: (oven.tempF ?? DEFAULT_OVEN_F) !== (plan.oven?.tempF ?? DEFAULT_OVEN_F) || (oven.vessel ?? 'covered') !== (plan.oven?.vessel ?? 'covered') };
+    oven: Boolean(hotter) || (oven.vessel ?? 'covered') !== (plan.oven?.vessel ?? 'covered') };
 }
 
 // --- Validation -------------------------------------------------------------
@@ -333,7 +335,8 @@ export function validate(r) {
   for (const f of r.flours) { check(f.pct, 'flour share'); check(f.protein, 'flour protein'); }
   for (const m of r.mixins) check(m.pct, 'mix-in amount');
   if (r.altitudeFt != null && !(r.altitudeFt >= -1500 && r.altitudeFt <= 20000)) errors.push('Enter an altitude between -1,500 and 20,000 ft (-450 and 6,100 m).');
-  if (r.oven?.tempF != null && !ovenInRange(r.oven.tempF)) errors.push('Enter an oven temperature between 300 and 1,000°F (150 and 540°C).');
+  const ovenF = r.oven?.tempF ?? r.oven?.hereF;
+  if (ovenF != null && !ovenInRange(ovenF)) errors.push('Enter an oven temperature between 300 and 1,000°F (150 and 540°C).');
   const total = sum(r.flours.map(f => f.pct));
   if (Math.abs(total - 100) > 0.05) errors.push(`Flour percentages add up to ${+total.toFixed(1)}%. They need to total 100%.`);
   const t = r.fermentTempF ?? r.roomTempF;
@@ -447,7 +450,7 @@ export function calculate(r, calibration = { bulk: 1, levain: 1, bulkN: 0, levai
   if (made !== plan && made.build < levain - 0.5) warnings.push('The levain added to the dough weighs more than the levain you built. Check those weights.');
   if (r.proof === 'bulk' && fridgeHours < 6) warnings.push('Dough takes about 4 hours to chill through. With under 6 hours in the fridge, go by the rise.');
   if (r.proof === 'bulk' && tempF < 60) warnings.push('At this temperature cold dough warms and proofs very slowly. The final proof time is rough.');
-  const bake = bakePlan({ doughG: loafDough, altitudeFt: r.altitudeFt ?? 0, convection: r.convection, seaLevelF: r.oven?.tempF ?? DEFAULT_OVEN_F, vessel: r.oven?.vessel, setF: r.oven?.setF });
+  const bake = bakePlan({ doughG: loafDough, altitudeFt: r.altitudeFt ?? 0, convection: r.convection, seaLevelF: r.oven?.tempF ?? DEFAULT_OVEN_F, hereF: r.oven?.tempF == null ? r.oven?.hereF : null, vessel: r.oven?.vessel, setF: r.oven?.setF });
   if (bake.ovenF > 500) warnings.push('The suggested oven setting is above 500°F (260°C). Check that your oven, pot and lid handle are rated for it.');
   if (waterTempF != null && r.knead === 'mixer' && rye < 50 && !a.frictionF) warnings.push('A stand mixer warms the dough. Enter that under Mixer friction in Advanced, or the dough will end up warmer than your target.');
   if (rye >= 50) warnings.push('Mostly-rye dough does not rise like wheat dough. Judge bulk by surface cracks and bubbles, not % rise.');

@@ -1,6 +1,6 @@
 import {
   FLOURS, RATINGS, calculate, calibrate, defaultRecipe, targetRise, score, inOven, advise, factorValues,
-  bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F,
+  bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F, bakePlan,
   plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges, doughStages, ovenInRange, currentStage, foldPlan, recipeFromBake,
 } from './calc.js';
 
@@ -261,7 +261,7 @@ function calculatorView() {
       if (d) { r.flours.forEach((f, i) => { f.pct = d.flours[i].pct; }); r.mixins.forEach((m, i) => { m.pct = d.mixins[i].pct; }); Object.assign(r.levain, d.levain); Object.assign(r, { hydration: d.hydration, salt: d.salt, weightMode: 'dough', loafWeight: d.loafWeight }); }
       setTotal();
     }
-    keepDraft(); results.replaceChildren(...resultPanels(r, () => tabs.show('design'))); timeline.draw();
+    drawOvenNotes(); keepDraft(); results.replaceChildren(...resultPanels(r, () => tabs.show('design'))); timeline.draw();
     const { errors, warnings } = calculate(kitchen(r), cal(r)), fix = new Set(errors).size;
     flag.textContent = fix ? `${fix} to fix` : warnings.length ? `${warnings.length} ${warnings.length === 1 ? 'warning' : 'warnings'}` : ''; flag.className = fix ? 'flag bad' : 'flag'; };
   const setTotal = () => { total.textContent = weighed ? `Total ${num(r.flours.reduce((a, f) => a + (f.weight || 0), 0))} g` : `Total ${num(r.flours.reduce((a, f) => a + (f.pct || 0), 0))}%`; };
@@ -340,6 +340,26 @@ function calculatorView() {
 
   r.saltAt ??= 'autolyse'; r.knead ??= 'hand'; r.folds ??= { count: 4, everyMin: 30 }; r.oven ??= { tempF: null, vessel: 'covered' };
   const alt = state.settings.altitudeFt, place = { alt: alt == null ? null : celsius() ? Math.round(alt * 0.3048) : alt, oven: state.settings.convection ? 'fan' : 'still' };
+  // The oven temperature is the baker's own, as set on the dial, unless they're converting one from a sea-level recipe.
+  const ovenBox = h('div'), seaNote = h('p', { className: 'muted' }), fanF = () => state.settings.convection ? 25 : 0;
+  const ovenHere = o => bakePlan({ doughG: 900, altitudeFt: state.settings.altitudeFt ?? 0, convection: Boolean(state.settings.convection), ...o }).ovenF;
+  const seaBox = h('input', { type: 'checkbox', checked: r.oven.tempF != null, onchange: () => {
+    // Switching back keeps the converted temperature as your own.
+    if (!seaBox.checked && ovenInRange(r.oven.tempF)) r.oven.hereF = ovenHere({ seaLevelF: r.oven.tempF }) + fanF(); else delete r.oven.hereF;
+    r.oven.tempF = null; drawOven(); update();
+  } });
+  const drawOven = () => {
+    const own = { v: r.oven.hereF == null ? null : r.oven.hereF - fanF() };
+    ovenBox.replaceChildren(seaBox.checked ? field('Sea-level temperature', r.oven, 'tempF', { unit: 'temp', onchange: update, placeholder: ovenTemp(DEFAULT_OVEN_F).replace(/\D+$/, ''), hint: 'From the recipe, without a fan' })
+      : field('Oven temperature', own, 'v', { unit: 'temp', onchange: v => { if (v == null) delete r.oven.hereF; else r.oven.hereF = v + fanF(); update(); }, hint: 'What you set your oven to. Blank uses the suggestion.' }));
+  };
+  const drawOvenNotes = () => {
+    if (!seaBox.checked) ovenBox.querySelector('input').placeholder = ovenTemp(ovenHere({})).replace(/\D+$/, '');
+    const sea = r.oven.tempF ?? DEFAULT_OVEN_F, ft = state.settings.altitudeFt;
+    seaNote.hidden = !seaBox.checked || !ovenInRange(sea);
+    seaNote.replaceChildren(ft == null ? 'Enter your altitude to convert it. At sea level' : `At ${height(ft)}`, ', set your oven to ', h('strong', null, ovenTemp(ovenHere({ seaLevelF: sea }))), fanF() ? ' with the fan on.' : '.', ft != null && ft < 3000 ? ' Below about 3,000 ft (900 m), altitude makes no difference.' : '');
+  };
+  drawOven();
   const starterPick = { id: state.starters.some(s => s.id === r.starterId) ? r.starterId : '' };
   const plan = { by: r.goals ? 'times' : 'amounts' };
   const mode = { v: r.mode ?? 'percent' }, w = r.weights;
@@ -361,9 +381,9 @@ function calculatorView() {
     h('section', { className: 'panel' }, h('h2', null, 'Kitchen and oven'),
       h('div', { className: 'fields' },
         field('Altitude', place, 'alt', { unit: celsius() ? 'm' : 'ft', placeholder: '0', hint: 'Saved for all recipes', onchange: v => { state.settings.altitudeFt = v == null ? null : celsius() ? v / 0.3048 : v; saveSettings(); update(); } }),
-        select('Oven', place, 'oven', { still: 'Conventional', fan: 'Convection (fan)' }, v => { state.settings.convection = v === 'fan'; saveSettings(); update(); }, 'Saved for all recipes'),
+        select('Oven', place, 'oven', { still: 'Conventional', fan: 'Convection (fan)' }, v => { state.settings.convection = v === 'fan'; saveSettings(); drawOven(); update(); }, 'Saved for all recipes'),
         select('Baked', r.oven, 'vessel', { covered: 'In a covered pot', open: 'On a stone with steam' }, update),
-        field('Sea-level oven temperature', r.oven, 'tempF', { unit: 'temp', onchange: update, placeholder: ovenTemp(DEFAULT_OVEN_F).replace(/\D+$/, ''), hint: 'For a conventional oven. Adjusted for you.' })))),
+        ovenBox), h('div', { className: 'ticks' }, h('label', null, seaBox, h('span', null, 'Convert the oven temperature from a sea-level recipe'))), seaNote)),
     h('div', null, h('section', { className: 'panel' }, h('h2', null, weighed ? 'Dough' : 'Formula'),
       h('div', { className: 'fields' }, weighed ? [
         field('Water', w, 'water', { unit: 'g', min: 0, onchange: update, hint: 'Not counting the levain' }),

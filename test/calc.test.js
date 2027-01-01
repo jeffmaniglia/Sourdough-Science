@@ -478,3 +478,16 @@ test('planning a step for a set time moves the rest of the timeline around it', 
   for (const s of [held, h2, h3, h4]) s.steps.reduce((a, b) => { assert.ok(b.time >= a.time); return b; });
   const out = run(['ready', 60], { mixed: 8, baked: 30 }, cold, 31, { bakeMin: 60 }); near(out.h('ready'), 33); assert.equal(out.ready.pinned, false);
 });
+
+test('a recipe’s oven temperature is for your kitchen, or converted from sea level', () => {
+  const k = (oven, o = {}) => calculate(recipe({ altitudeFt: 5000, oven: { vessel: 'covered', ...oven }, ...o }));
+  assert.equal(k({}).bake.ovenF, 475); // suggested
+  assert.equal(k({ hereF: 460 }).bake.ovenF, 460); assert.equal(k({ hereF: 460 }).bake.extraF, 0); // used as it is
+  assert.equal(k({ tempF: 460 }).bake.ovenF, 485); assert.equal(k({ tempF: 460, hereF: 400 }).bake.ovenF, 485); // from sea level, as older recipes were
+  near(k({ hereF: 485 }).bake.minutes, k({ tempF: 460 }).bake.minutes);
+  const fan = k({ hereF: 460 }, { convection: true }); assert.equal(fan.bake.ovenF, 435); near(fan.bake.minutes, k({ hereF: 460 }).bake.minutes);
+  assert.equal(k({ hereF: 45 }).errors.length, 1); assert.deepEqual(k({ hereF: null, tempF: null }).errors, []);
+  const plan = { ...recipe({ altitudeFt: 5000, oven: { vessel: 'covered', tempF: 460 } }), convection: false }, n = recipeFromBake({ recipe: plan, actual: { ovenF: 500 } });
+  assert.ok(n.oven); assert.equal(n.recipe.oven.hereF, 500); assert.equal(n.recipe.oven.tempF, null);
+  const same = recipeFromBake({ recipe: plan, actual: { ovenF: 485 } }); assert.equal(same.oven, false); assert.equal(same.recipe.oven.tempF, 460);
+});

@@ -96,7 +96,9 @@ The usual plan is 4 sets, 30 minutes apart, which takes the first two hours afte
 
 ## Altitude and oven
 
-Altitude and oven type are set once, on the calculator, and apply to every recipe. They adjust the oven setting, bake time, the loaf temperature to aim for, and bulk time. Each bake keeps the values it was logged with.
+Altitude and oven type are set once, on the calculator, and apply to every recipe. They adjust the suggested oven setting, bake time, the loaf temperature to aim for, and bulk time. Each bake keeps the values it was logged with.
+
+For each recipe, enter the temperature you set your own oven to, or leave it blank to use the suggestion for your altitude. If the recipe was written for sea level, tick "Convert the oven temperature from a sea-level recipe", enter its temperature, and the app works out yours.
 
 To bake differently once, use the Bake section on the bake's page. Change the oven setting, pot or stone, or the fan, and that bake's time updates. The recipe doesn't change.
 
