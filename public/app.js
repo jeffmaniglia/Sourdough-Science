@@ -364,9 +364,11 @@ function calculatorView() {
 }
 
 const inside = k => `${temp(k.internalF[0]).replace(/°.$/, '')}–${temp(k.internalF[1])}`;
+/** Time left after the lid comes off or the steam ends. */
+const secondStage = k => `${Math.max(1, k.low - k.firstStage)}–${k.high - k.firstStage} min`;
 function bakeText(k) {
-  const rest = `${Math.max(1, k.low - k.firstStage)}–${k.high - k.firstStage} min`, done = `Done when deep brown and ${inside(k)} inside.`;
-  if (k.vessel === 'covered') return `Preheat the pot at ${ovenTemp(k.ovenF)}${k.convection ? ' with the fan on' : ''}. Bake ${k.firstStage} min covered, then ${rest} uncovered. ${done}`;
+  const rest = secondStage(k), done = `That’s ${k.low}–${k.high} min in total. Done when deep brown and ${inside(k)} inside.`;
+  if (k.vessel === 'covered') return `Preheat the pot at ${ovenTemp(k.ovenF)}${k.convection ? ' with the fan on' : ''}. Bake ${k.firstStage} min with the lid on. Take the lid off and bake ${rest} more. ${done}`;
   return k.convection ? `Preheat to ${ovenTemp(k.stillF)}. Bake ${k.firstStage} min with steam and the fan off, then ${rest} with the fan on at ${ovenTemp(k.ovenF)}. ${done}`
     : `Preheat to ${ovenTemp(k.ovenF)}. Bake ${k.firstStage} min with steam, then ${rest} without. ${done}`;
 }
@@ -381,11 +383,12 @@ function bakeDetails(c) {
   return [
     h('div', { className: 'predict' },
       h('div', null, h('span', null, open && k.convection ? 'Oven, fan off then on' : 'Set the oven to'), h('b', null, open && k.convection ? `${ovenTemp(k.stillF)}, ${ovenTemp(k.ovenF)}` : ovenTemp(k.ovenF))),
-      h('div', null, h('span', null, 'Bake for'), h('b', null, `${k.low}–${k.high} min`)),
-      h('div', null, h('span', null, open ? 'Steam for' : 'Lid off after'), h('b', null, `${k.firstStage} min`)),
+      h('div', null, h('span', null, open ? 'First bake with steam' : 'First bake with lid on'), h('b', null, `${k.firstStage} min`)),
+      h('div', null, h('span', null, open ? 'Then bake without steam' : 'Then bake with lid off'), h('b', null, `${secondStage(k)} more`)),
+      h('div', null, h('span', null, 'Total bake time'), h('b', null, `${k.low}–${k.high} min`)),
       h('div', null, h('span', null, 'Take out at'), h('b', null, `${inside(k)} inside`))),
     ...notes.map(n => h('p', { className: 'muted' }, n)),
-    h('small', null, 'Bake time is an estimate for one loaf. Start checking 5 min early, and log what worked.')];
+    h('small', null, 'Bake times are estimates for one loaf. Start checking 5 min early, and log what worked.')];
 }
 
 const KNEAD = { hand: 'By hand', mixer: 'In a stand mixer' };
@@ -699,7 +702,7 @@ function bakeView(id) {
     ovenField.querySelector('input').placeholder = ovenTemp(suggested.ovenF).replace(/\D+$/, '');
     const moved = plan && (k.low !== plan.low || k.high !== plan.high || k.ovenF !== plan.ovenF || k.vessel !== plan.vessel || k.convection !== plan.convection);
     baking.replaceChildren(...[set != null && !ovenInRange(set) && h('p', { className: 'error' }, `Enter an oven setting between ${ovenTemp(300)} and ${ovenTemp(1000)}. Until then, this uses the suggested setting.`),
-      moved && h('p', { className: 'muted' }, `Changed for this bake. The recipe’s plan was ${ovenTemp(plan.ovenF)} for ${plan.low}–${plan.high} min.`), ...bakeDetails(now)].filter(Boolean));
+      moved && h('p', { className: 'muted' }, `Changed for this bake. The recipe’s plan was ${ovenTemp(plan.ovenF)} for ${plan.low}–${plan.high} min in total.`), ...bakeDetails(now)].filter(Boolean));
   };
   const ovenChange = () => { b.oven = { vessel: oven.vessel, convection: oven.type === 'fan' }; change(); };
   refreshBake = drawPlan;
@@ -770,7 +773,7 @@ function bakeView(id) {
           h('p', null), baking,
           h('h3', null, 'How it went'),
           h('div', { className: 'fields' },
-            field('Actual bake time', b.actual, 'bakeMin', { unit: 'min', onchange: change }),
+            field('Actual total bake time', b.actual, 'bakeMin', { unit: 'min', onchange: change }),
             field('Inside the loaf', b.actual, 'internalF', { unit: 'temp', onchange: change }),
             field('Baked weight', b.actual, 'bakedWeight', { unit: 'g per loaf', onchange: change })))),
       h('div', null,
