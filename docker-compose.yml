@@ -1,6 +1,6 @@
 services:
   sourdough:
-    image: ghcr.io/OWNER/sourdough-calculator:latest
+    image: ghcr.io/jeffmaniglia/sourdough-science:latest
     build: .
     restart: unless-stopped
     ports:

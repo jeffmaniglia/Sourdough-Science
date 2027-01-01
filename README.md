@@ -6,7 +6,7 @@ Works out ingredient weights, levain build and fermentation timing for sourdough
 
 ### Unraid
 
-Install **Sourdough-Calculator** from Community Applications, then open its web page. To try it before it's listed there, go to Docker > Add Container and fill in the image `ghcr.io/OWNER/sourdough-calculator:latest`, port 3000, and folders for `/data` and `/backups`.
+Install **Sourdough-Calculator** from Community Applications, then open its web page. To try it before it's listed there, go to Docker > Add Container and fill in the image `ghcr.io/jeffmaniglia/sourdough-science:latest`, port 3000, and folders for `/data` and `/backups`.
 
 ### Docker
 
@@ -14,7 +14,7 @@ Install **Sourdough-Calculator** from Community Applications, then open its web 
 docker run -d --name sourdough --restart unless-stopped -p 3000:3000 \
   -e PUID=1000 -e PGID=1000 \
   -v ./data:/data -v ./backups:/backups \
-  ghcr.io/OWNER/sourdough-calculator:latest
+  ghcr.io/jeffmaniglia/sourdough-science:latest
 ```
 
 Or use `docker compose up -d` with the included `docker-compose.yml`.
@@ -52,7 +52,7 @@ Backups aren't encrypted. They contain everyone's data, and passwords only as sa
 
 ## Feedback
 
-Please report bugs and ideas at https://github.com/OWNER/sourdough-calculator/issues.
+Please report bugs and ideas at https://github.com/jeffmaniglia/Sourdough-Science/issues.
 
 ## How it calculates
 
