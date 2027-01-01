@@ -1,6 +1,6 @@
 import {
   FLOURS, RATINGS, calculate, calibrate, defaultRecipe, targetRise, score, inOven, advise, factorValues,
-  bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F, bakePlan,
+  bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F, bakePlan, starterPace,
   plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges, doughStages, ovenInRange, currentStage, foldPlan, recipeFromBake,
 } from './calc.js';
 
@@ -39,15 +39,7 @@ const dated = d => `${new Date(d).toLocaleDateString([], { weekday: 'short', mon
 const day = s => new Date(s + 'T12:00').toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
 // Altitude and oven type belong to the kitchen, so they live in settings and are stamped onto each bake.
 const kitchen = r => ({ ...r, altitudeFt: state.settings.altitudeFt ?? 0, convection: Boolean(state.settings.convection) });
-// Bakes logged before altitude existed were made here too; without this, altitude would be counted twice.
-// With a starter chosen, its own bakes set the pace; until it has some, all bakes do.
-function learn(bakes, starterId) {
-  const from = list => calibrate(list.map(b => b.recipe.altitudeFt == null ? { ...b, recipe: kitchen(b.recipe) } : b));
-  const all = from(bakes);
-  if (!starterId) return all;
-  const own = from(bakes.filter(b => b.recipe.starterId === starterId));
-  return { ...(own.bulkN ? { bulk: own.bulk, bulkN: own.bulkN } : { bulk: all.bulk, bulkN: all.bulkN }), ...(own.levainN ? { levain: own.levain, levainN: own.levainN } : { levain: all.levain, levainN: all.levainN }) };
-}
+const learn = (bakes, starterId) => starterPace(bakes, starterId, kitchen);
 const cal = r => learn(state.bakes, r?.starterId);
 const ovenTemp = f => celsius() ? `${Math.round(toC(f) / 5) * 5}°C` : `${Math.round(f / 5) * 5}°F`;
 const height = ft => celsius() ? `${Math.round(ft * 0.3048).toLocaleString()} m` : `${Math.round(ft).toLocaleString()} ft`;

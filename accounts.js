@@ -30,7 +30,8 @@ const clean = {
 export function prepareAccounts(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL, password TEXT NOT NULL, admin INTEGER NOT NULL, created INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS shares(kind TEXT NOT NULL, id TEXT NOT NULL, user_id TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(kind, id));`);
   for (const t of OWNED) {
     if (!db.pragma(`table_info(${t})`).some(c => c.name === 'user_id')) db.exec(`ALTER TABLE ${t} ADD COLUMN user_id TEXT`);
     db.exec(`CREATE INDEX IF NOT EXISTS ${t}_user ON ${t}(user_id)`);
@@ -124,6 +125,7 @@ export function createAccounts(db) {
         for (const t of OWNED) db.prepare(`DELETE FROM ${t} WHERE user_id = ?`).run(id);
         db.prepare('DELETE FROM settings WHERE key = ?').run(id);
         db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+        db.prepare('DELETE FROM shares WHERE user_id = ?').run(id);
         db.prepare('DELETE FROM users WHERE id = ?').run(id);
       })();
     },

@@ -214,3 +214,67 @@ test('photo space is limited', async t => {
   const { call } = await start(t, { PHOTO_LIMIT_MB: '0.00001' }), b = id(); await call('PUT', `bakes/${b}`, {});
   assert.deepEqual([(await call('POST', `bakes/${b}/photos`, jpeg)).status, (await call('POST', `bakes/${b}/photos`, jpeg)).status, (await call('POST', `bakes/${b}/photos`, jpeg)).status], [200, 200, 413]);
 });
+
+const RECIPE = { name: 'Country', hydration: 75, salt: 2, loaves: 1, loafWeight: 900, weightMode: 'dough', flours: [{ type: 'bread', pct: 100, protein: 12.7, secret: 'PRIVATE' }], mixins: [], levain: { pct: 20, hydration: 100, ratio: 2, flour: 'bread' }, roomTempF: 74, proof: 'cold', advanced: {}, oven: { hereF: 475, vessel: 'covered' } };
+const json = async r => (await r).json(), status = async r => (await r).status;
+/** Ada shares nothing yet; every private field says PRIVATE. */
+async function kitchenOf(call) {
+  const r = id(), b = id(), s = id();
+  await call('PUT', 'settings', { altitudeFt: 5000, unit: 'C', other: 'PRIVATE' });
+  await call('PUT', `starters/${s}`, { name: 'Doughlene', since: '2020-01-01', kept: 'fridge', flours: [{ type: 'rye', pct: 100, protein: 9 }], notes: 'PRIVATE', lastFed: '2026-01-01T00:00:00Z', containerG: 123456, remindHours: 654321 });
+  await call('PUT', `recipes/${r}`, { ...RECIPE, notes: 'Use cold water', starterId: s, schedule: { step: 'ready', note: 'PRIVATE' }, history: [{ bakeName: 'PRIVATE' }], extra: 'PRIVATE' });
+  await call('PUT', `bakes/${b}`, { name: 'Sunday', date: '2026-01-02', recipe: { ...RECIPE, id: r, starterId: s, altitudeFt: 5000, notes: 'PRIVATE', history: [{ x: 'PRIVATE' }] }, starter: { id: s, name: 'Doughlene', notes: 'PRIVATE' },
+    times: { fed: '2026-01-01T08:00:00Z', mixed: '2026-01-01T20:00:00Z', bulkEnd: '2026-01-02T08:00:00Z', other: 'PRIVATE' }, levainPeak: 'yes', actual: { doughTempF: 74, risePct: 55 }, predicted: { peakH: 7, cal: { bulk: 1, levain: 1, x: 'PRIVATE' } }, ratings: { crumb: 4 }, worked: 'Long proof', pin: { step: 'PRIVATE' }, extra: 'PRIVATE' });
+  return { r, b, s, photo: (await json(call('POST', `bakes/${b}/photos`, jpeg))).id };
+}
+
+test('sharing is off until asked for, and only the owner can turn it on', async t => {
+  const { call, anyone, addPerson } = await start(t), bo = await addPerson('bo'), cy = await addPerson('cy'), { r, b, s, photo } = await kitchenOf(bo.call), all = { recipes: r, bakes: b, starters: s };
+  assert.deepEqual(await json(cy.call('GET', 'shared')), { recipes: [], bakes: [], starters: [] });
+  for (const [k, x] of Object.entries(all)) {
+    for (const who of [cy.call, call]) { assert.equal(await status(who('GET', `${k}/${x}/shared`)), 404); assert.equal(await status(who('PUT', `${k}/${x}/share`, {})), 404); }
+    assert.equal((await json(bo.call('GET', `${k}/${x}/shared`))).sharedAt, null); // a preview, for its owner only
+    assert.equal(await status(anyone('GET', `${k}/${x}/shared`)), 401); assert.equal(await status(anyone('PUT', `${k}/${x}/share`, {})), 401);
+  }
+  assert.equal(await status(anyone('GET', 'shared')), 401); assert.equal(await status(cy.call('GET', `photos/${photo}`)), 404);
+  assert.equal(await status(bo.call('PUT', `flours/${id()}/share`, {})), 404); assert.equal(await status(bo.call('PUT', `recipes/${id()}/share`, {})), 404);
+  // Sharing one thing shares nothing else
+  await bo.call('PUT', `recipes/${r}/share`, {});
+  const seen = await json(cy.call('GET', 'shared')); assert.deepEqual([seen.recipes.map(x => [x.id, x.name, x.by.name]), seen.bakes, seen.starters], [[[r, 'Country', 'bo']], [], []]);
+  assert.equal((await json(cy.call('GET', `recipes/${r}/shared`))).starter, null); assert.equal(await status(cy.call('GET', `bakes/${b}/shared`)), 404); assert.equal(await status(cy.call('GET', `photos/${photo}`)), 404);
+  // A view isn't a way in
+  assert.equal(await status(cy.call('PUT', `recipes/${r}`, { name: 'Hacked' })), 404); await cy.call('DELETE', `recipes/${r}`); assert.equal(await status(cy.call('DELETE', `recipes/${r}/share`)), 404);
+  assert.deepEqual((await json(cy.call('GET', 'state'))).recipes, []); assert.deepEqual((await json(cy.call('GET', 'state'))).shared, { recipes: [], bakes: [], starters: [] });
+  assert.deepEqual((await json(bo.call('GET', 'state'))).shared, { recipes: [r], bakes: [], starters: [] });
+  await bo.call('PUT', `recipes/${r}`, { ...RECIPE, name: 'Country 2' }); assert.equal((await json(cy.call('GET', `recipes/${r}/shared`))).name, 'Country 2'); // always the current version
+  await bo.call('PUT', `bakes/${b}/share`, {}); const p = await cy.call('GET', `photos/${photo}`); assert.equal(p.status, 200); assert.equal(p.headers.get('cache-control'), 'no-store'); assert.equal(await status(cy.call('DELETE', `photos/${photo}`)), 200); assert.equal(await status(bo.call('GET', `photos/${photo}`)), 200);
+  await bo.call('DELETE', `bakes/${b}/share`); assert.equal(await status(cy.call('GET', `photos/${photo}`)), 404);
+  // An administrator can stop something being shared, but not see what isn't
+  assert.equal(await status(call('DELETE', `recipes/${r}/share`)), 200); assert.equal(await status(cy.call('GET', `recipes/${r}/shared`)), 404); assert.equal((await json(bo.call('GET', 'state'))).recipes[0].name, 'Country 2');
+});
+
+test('only listed details are shared', async t => {
+  const { call, addPerson } = await start(t), bo = await addPerson('bo'), { r, b, s, photo } = await kitchenOf(call);
+  for (const [k, x] of [['recipes', r], ['bakes', b], ['starters', s]]) await call('PUT', `${k}/${x}/share`, {});
+  const got = { list: await json(bo.call('GET', 'shared')), recipe: await json(bo.call('GET', `recipes/${r}/shared`)), bake: await json(bo.call('GET', `bakes/${b}/shared`)), starter: await json(bo.call('GET', `starters/${s}/shared`)) };
+  for (const [k, v] of Object.entries(got)) for (const word of ['PRIVATE', '123456', '654321', 'lastFed', 'username', 'scrypt']) assert.ok(!JSON.stringify(v).includes(word), `${k}: ${word}`);
+  assert.deepEqual([got.recipe.notes, got.recipe.altitudeFt, got.recipe.oven.hereF, got.recipe.starter, got.recipe.pace.bulkN, got.recipe.pace.levainN], ['Use cold water', 5000, 475, { id: s, name: 'Doughlene' }, 1, 1]);
+  assert.deepEqual([got.bake.worked, got.bake.photos, got.bake.recipe.id, got.bake.recipe.hydration, got.bake.ratings], ['Long proof', [photo], r, 75, { crumb: 4 }]);
+  assert.deepEqual([got.starter.name, got.starter.kept, got.starter.pace.levainN, got.list.bakes[0].score, got.list.bakes[0].photo], ['Doughlene', 'fridge', 1, 4, photo]);
+  assert.ok(got.recipe.pace.levain > 1.1); // 12 h to peak is slower than the published time
+  await call('DELETE', `recipes/${r}/share`); assert.ok(!('id' in (await json(bo.call('GET', `bakes/${b}/shared`))).recipe));
+  // Odd data can't break the page for everyone else
+  const odd = id(); await bo.call('PUT', `bakes/${odd}`, { name: { a: 1 }, recipe: 'x', ratings: [5], times: null }); await bo.call('PUT', `bakes/${odd}/share`, {}); await bo.call('PUT', `starters/${odd}`, { flours: 'x' }); await bo.call('PUT', `starters/${odd}/share`, {});
+  for (const p of ['shared', `bakes/${odd}/shared`, `starters/${odd}/shared`]) assert.equal(await status(call('GET', p)), 200, p);
+});
+
+test('sharing ends with the record, the account or a restore, and stays out of personal downloads', async t => {
+  const { call, addPerson, dir } = await start(t), bo = await addPerson('bo'), { r, b, s } = await kitchenOf(bo.call), share = async () => { for (const [k, x] of [['recipes', r], ['bakes', b], ['starters', s]]) await bo.call('PUT', `${k}/${x}/share`, {}); };
+  const count = async () => Object.values(await json(call('GET', 'shared'))).map(x => x.length); await share(); assert.deepEqual(await count(), [1, 1, 1]);
+  const zip = Buffer.from(await (await bo.call('GET', 'backup')).arrayBuffer()), file = path.join(dir, 'mine.db'); fs.writeFileSync(file, unzipSync(zip)['sourdough.db']);
+  const copy = new Database(file, { readonly: true }); assert.ok(!copy.prepare("SELECT 1 FROM sqlite_master WHERE name = 'shares'").get()); copy.close();
+  assert.equal(await status(bo.call('POST', 'restore', zip)), 200); assert.deepEqual(await count(), [0, 0, 0]); assert.equal((await json(bo.call('GET', 'state'))).recipes.length, 1);
+  await share(); await bo.call('DELETE', `starters/${s}`); assert.deepEqual(await count(), [1, 1, 0]); await bo.call('PUT', `starters/${s}`, { name: 'Again' }); assert.deepEqual(await count(), [1, 1, 0]);
+  await bo.call('DELETE', `bakes/${b}`); assert.deepEqual(await count(), [1, 0, 0]);
+  await call('DELETE', `users/${bo.id}`); assert.deepEqual(await count(), [0, 0, 0]);
+});

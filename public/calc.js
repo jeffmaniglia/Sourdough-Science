@@ -96,6 +96,8 @@ export const pressureRatio = ft => (1 - 6.8756e-6 * ft) ** 5.2559;
 export const boilingF = ft => toF(1730.63 / (8.07131 - Math.log10(760 * pressureRatio(ft))) - 233.426);
 
 export const DEFAULT_OVEN_F = 450;
+/** How much hotter than at sea level to set the oven. */
+const ovenBoost = ft => ft < 3000 ? 0 : Math.round((15 + Math.min(10, (ft - 3000) / 200)) / 5) * 5;
 /**
  * Oven setting, time and doneness for one loaf.
  * - Oven: +15-25°F from about 3,000 ft (King Arthur; The Perfect Loaf uses +25 at 5,000 ft). Fan: 25°F lower (King Arthur).
@@ -108,7 +110,7 @@ export const DEFAULT_OVEN_F = 450;
  */
 export function bakePlan({ doughG, altitudeFt = 0, convection = false, seaLevelF = DEFAULT_OVEN_F, hereF = null, vessel = 'covered', setF = null }) {
   const boil = boilingF(altitudeFt);
-  const extra = setF != null || hereF != null || altitudeFt < 3000 ? 0 : Math.round((15 + Math.min(10, (altitudeFt - 3000) / 200)) / 5) * 5;
+  const extra = setF != null || hereF != null ? 0 : ovenBoost(altitudeFt);
   const equivalentF = setF != null ? setF + (convection ? 25 : 0) : hereF ?? seaLevelF + extra;
   const minutes = 43 * (doughG / 900) ** (2 / 3) * (DEFAULT_OVEN_F - 212) / (equivalentF - boil);
   return {
@@ -589,6 +591,48 @@ export function calibrate(bakes) {
   // Latest 10 bakes, pulled toward 1 while there is little data; mistyped times are capped.
   const factor = v => { const x = v.slice(0, 10).map(k => clamp(k, -0.7, 0.7)); return Math.exp(sum(x) / (x.length + 1)); };
   return { bulk: factor(bulk), levain: factor(lev), bulkN: Math.min(10, bulk.length), levainN: Math.min(10, lev.length) };
+}
+
+/**
+ * The speeds to plan with: the chosen starter's own, or until it has logged bakes, everything the person has baked.
+ * Bakes from before altitude was recorded were made in the same kitchen; kitchen(recipe) fills that in, or altitude would count twice.
+ */
+export function starterPace(bakes, starterId, kitchen = r => r) {
+  const from = list => calibrate(list.map(b => b.recipe.altitudeFt == null ? { ...b, recipe: kitchen(b.recipe) } : b)), all = from(bakes);
+  if (!starterId) return all;
+  const own = from(bakes.filter(b => b.recipe.starterId === starterId));
+  return { ...(own.bulkN ? { bulk: own.bulk, bulkN: own.bulkN } : { bulk: all.bulk, bulkN: all.bulkN }), ...(own.levainN ? { levain: own.levain, levainN: own.levainN } : { levain: all.levain, levainN: all.levainN }) };
+}
+
+/**
+ * Fits someone else's recipe to your starter and kitchen. Starters differ in how fast they work, so the same amounts take a different time.
+ * This keeps the times, by changing how the levain is fed and how much goes in, and sets the oven for your altitude.
+ * theirs and mine are {pace, altitudeFt, convection}, with pace from starterPace(). Times are hours, as {levainH, bulkH}:
+ * theirs, sameAmounts (the recipe unchanged, with your starter) and adapted. missed lists times your starter can't match.
+ * known says whether each starter has any logged bakes behind its speed. Returns null if the recipe can't be calculated.
+ */
+export function adaptRecipe(r, theirs, mine) {
+  const at = k => ({ altitudeFt: k.altitudeFt ?? 0, convection: Boolean(k.convection) });
+  let recipe = { ...r, levain: { ...r.levain }, oven: { ...r.oven } };
+  if (r.mode === 'weights') {
+    const d = fromWeights(r); if (!d) return null;
+    const { weights, ...rest } = recipe;
+    recipe = { ...rest, mode: 'percent', hydration: d.hydration, salt: d.salt, weightMode: 'dough', loafWeight: d.loafWeight, levain: { ...recipe.levain, ...d.levain },
+      flours: r.flours.map((f, n) => ({ ...f, pct: d.flours[n].pct })), mixins: r.mixins.map((m, n) => ({ ...m, pct: d.mixins[n].pct })) };
+  }
+  const times = (x, k) => { const c = calculate({ ...x, ...at(k) }, k.pace); return c.errors.length ? null : { levainH: c.peak.hours, bulkH: c.bulk.hours }; };
+  const before = times(recipe, theirs), sameAmounts = times(recipe, mine);
+  if (!before || !sameAmounts) return null;
+  const fed = recipe.levain.ratio > 0, off = k => Math.abs(sameAmounts[k] / before[k] - 1) >= 0.02; // closer than that isn't worth changing
+  const goals = { levainH: fed && off('levainH') ? before.levainH : null, bulkH: off('bulkH') ? before.bulkH : null };
+  const { levain, missed } = solveLevain({ ...recipe, ...at(mine), goals }, mine.pace), tidy = x => +x.toPrecision(3);
+  if (goals.levainH) recipe.levain.ratio = tidy(levain.ratio);
+  if (goals.bulkH) recipe.levain.pct = tidy(levain.pct);
+  // Their own oven temperature suits their altitude. One from sea level is converted anyway.
+  const was = recipe.oven.tempF == null ? recipe.oven.hereF : null, now = was == null ? null : was - ovenBoost(theirs.altitudeFt ?? 0) + ovenBoost(mine.altitudeFt ?? 0);
+  if (now != null) recipe.oven.hereF = now;
+  return { recipe, theirs: before, sameAmounts, adapted: times(recipe, mine) ?? sameAmounts, changed: Boolean(goals.levainH || goals.bulkH), missed,
+    oven: was != null && now !== was ? { from: was, to: now } : null, known: { theirs: Boolean(theirs.pace?.bulkN || theirs.pace?.levainN), mine: Boolean(mine.pace?.bulkN || mine.pace?.levainN) } };
 }
 
 // --- Following a bake -------------------------------------------------------
