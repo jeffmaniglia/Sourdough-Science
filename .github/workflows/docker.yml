@@ -1,0 +1,71 @@
+name: Test and publish
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build for testing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: sourdough-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Try the container
+        run: |
+          mkdir -p /tmp/t/data /tmp/t/backups
+          docker run -d --name t -p 3000:3000 -v /tmp/t/data:/data -v /tmp/t/backups:/backups sourdough-test
+          wait_up() { for i in $(seq 30); do curl -fs localhost:3000/api/health && return 0; sleep 1; done; docker logs t; return 1; }
+          wait_up
+          curl -fs -c jar -d '{"name":"Test","username":"test","password":"test-password"}' localhost:3000/api/setup
+          curl -fs -b jar -X POST localhost:3000/api/backup/run
+          test "$(stat -c %u:%g /tmp/t/data/sourdough.db)" = "99:100"
+          ls /tmp/t/backups/*.zip
+          docker restart t && wait_up
+          curl -fs -b jar localhost:3000/api/state | grep -q '"username":"test"'
+          echo new-password | docker exec -i t node manage.js reset-password test
+          curl -fs -d '{"username":"test","password":"new-password"}' localhost:3000/api/login
+      - if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: github.event_name != 'pull_request'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/sourdough-calculator
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha

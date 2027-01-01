@@ -1,0 +1,680 @@
+// Pure calculation engine: shared by the browser app and the tests.
+// Weights are grams, temperatures are °F, durations are hours unless named otherwise.
+
+export const FLOURS = {
+  bread: { name: 'Bread flour', protein: 12.7, whole: 0 },
+  strong: { name: 'High-gluten flour', protein: 14, whole: 0 },
+  ap: { name: 'All-purpose flour', protein: 11.7, whole: 0 },
+  t00: { name: 'Tipo 00', protein: 12, whole: 0 },
+  ww: { name: 'Whole wheat', protein: 14, whole: 100 },
+  spelt: { name: 'Whole spelt', protein: 13, whole: 100 },
+  rye: { name: 'Whole rye', protein: 9, whole: 100, rye: true },
+  other: { name: 'Other flour', protein: 12, whole: 0 },
+};
+
+/**
+ * Protein % from a nutrition label. Labels per serving usually round protein to a whole gram,
+ * so low and high give the range the true value could be in. Null if the numbers can't be right.
+ */
+export function labelProtein(proteinG, servingG) {
+  if (!(proteinG > 0 && servingG > 0 && proteinG < servingG)) return null;
+  const pct = g => g / servingG * 100, rounded = Number.isInteger(proteinG) && servingG < 100;
+  return { pct: pct(proteinG), low: pct(proteinG - (rounded ? 0.5 : 0)), high: pct(proteinG + (rounded ? 0.5 : 0)), rounded };
+}
+
+export const defaultRecipe = () => ({
+  name: '', mode: 'percent',
+  loaves: 1, loafWeight: 900, weightMode: 'dough', bakeLoss: 15,
+  hydration: 75, salt: 2, saltAt: 'autolyse', // or 'mix': with the levain and a little held-back water
+  flours: [{ type: 'bread', pct: 90, protein: 12.7 }, { type: 'ww', pct: 10, protein: 14 }],
+  levain: { pct: 20, hydration: 100, ratio: 2, flour: 'bread' },
+  roomTempF: 74, fermentTempF: null, riseTarget: null,
+  proof: 'cold', fridgeHours: null, // 'room': no fridge, 'cold': final proof in the fridge, 'bulk': bulk in the fridge
+  goals: null, // {levainH, bulkH}: work the levain out from these times
+  knead: 'hand', // or 'mixer'
+  oven: { tempF: null, vessel: 'covered' }, // tempF is the sea-level, no-fan temperature; null means 450
+  mixins: [],
+  advanced: { targetDoughTempF: null, flourTempF: null, levainTempF: null, frictionF: 0 },
+  notes: '',
+});
+
+export const toC = f => (f - 32) / 1.8;
+export const toF = c => c * 1.8 + 32;
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+const sum = a => a.reduce((x, y) => x + y, 0);
+
+// --- Fermentation model ----------------------------------------------------
+// Temperature response of sourdough yeast (C. milleri), relative to its optimum of ~27°C.
+// Gänzle et al. 1998, Appl Environ Microbiol 64:2616, Table 2, model 1a.
+export function yeastActivity(tempF) {
+  const x = 35.9 - toC(tempF);
+  return x <= 0 ? 0 : Math.min(1, 0.029 * x ** 3 * Math.exp(-0.34 * x));
+}
+
+// Fitted to The Sourdough Journey's 2022 timetables (5-20% starter, 66-74°F) and its
+// 2024 dough temping guide (66-80°F): mean error 5.1%, worst case 15.5%.
+const RATE = 0.28, TEMP_POWER = 0.6037, GAS = 0.404;
+// Matched to King Arthur's 78°F feeding trials (1:1:1 peaks ~5 h, 1:2:2 by 8 h, 1:4:4 by 12 h).
+const LEVAIN_GROWTH = 2.9;
+
+const growthRate = tempF => RATE * yeastActivity(tempF) ** TEMP_POWER;
+
+/** Hours of bulk to reach a % rise. levainPct = levain weight / flour added to the dough. */
+export const bulkHours = (tempF, levainPct, risePct, speed = 1) =>
+  Math.log(1 + risePct / (GAS * levainPct)) / (growthRate(tempF) * speed);
+
+/** Hours for a levain fed 1:ratio to peak. */
+export const levainPeakHours = (tempF, ratio, speed = 1) =>
+  Math.log(1 + LEVAIN_GROWTH * ratio) / (growthRate(tempF) * speed);
+
+// --- Fridge ---
+// Dough moves toward the surrounding temperature exponentially. The 2.5 h time constant is a rule of
+// thumb for 1-2 kg in a tub. Yeast growth stops near 8°C / 46°F (Gänzle 1998, Tmin of model 1b).
+export const FRIDGE_F = 39;
+const COOLING_H = 2.5, STOP_F = 46.4, STEP = 0.02;
+const drift = (from, to, h) => to + (from - to) * Math.exp(-h / COOLING_H);
+const activeRate = f => f > STOP_F ? growthRate(f) : 0;
+
+/** Growth (in log units) that still happens after warm dough goes into the fridge. */
+export function fridgeGrowth(tempF, hours) {
+  let g = 0;
+  for (let t = STEP / 2; t < Math.min(hours, 24); t += STEP) g += activeRate(drift(tempF, FRIDGE_F, t)) * STEP;
+  return g;
+}
+/** Hours for cold dough to warm up at tempF and complete some growth. */
+export function warmUpHours(tempF, growth) {
+  let g = 0, t = 0;
+  while (g < growth && t < 48) { g += activeRate(drift(FRIDGE_F, tempF, t + STEP / 2)) * STEP; t += STEP; }
+  return t;
+}
+
+// --- Altitude and baking ---
+/** Air pressure relative to sea level (standard atmosphere). */
+export const pressureRatio = ft => (1 - 6.8756e-6 * ft) ** 5.2559;
+/** Boiling point of water, from the Antoine equation. */
+export const boilingF = ft => toF(1730.63 / (8.07131 - Math.log10(760 * pressureRatio(ft))) - 233.426);
+
+export const DEFAULT_OVEN_F = 450;
+/**
+ * Oven setting, time and doneness for one loaf.
+ * - Oven: +15-25°F from about 3,000 ft (King Arthur; The Perfect Loaf uses +25 at 5,000 ft). Fan: 25°F lower (King Arthur).
+ * - Time: 43 min for 900 g of dough at 450°F, a rule of thumb, scaled by weight^(2/3) and by the gap between
+ *   the oven and the boiling point. At altitude this falls between King Arthur (17-27% shorter) and
+ *   The Perfect Loaf (no shorter once the oven is hotter).
+ * - Inside: lean bread is done 2-7°F below boiling, which is the usual 205-210°F at sea level.
+ */
+export function bakePlan({ doughG, altitudeFt = 0, convection = false, seaLevelF = DEFAULT_OVEN_F, vessel = 'covered' }) {
+  const boil = boilingF(altitudeFt);
+  const extra = altitudeFt < 3000 ? 0 : 15 + Math.min(10, (altitudeFt - 3000) / 200);
+  const equivalentF = seaLevelF + Math.round(extra / 5) * 5;
+  const minutes = 43 * (doughG / 900) ** (2 / 3) * (DEFAULT_OVEN_F - 212) / (equivalentF - boil);
+  return {
+    stillF: equivalentF, ovenF: equivalentF - (convection ? 25 : 0), extraF: equivalentF - seaLevelF, convection, vessel, altitudeFt, boilF: boil,
+    minutes, low: Math.round(minutes * 0.9), high: Math.round(minutes * 1.1),
+    firstStage: Math.round(minutes * (vessel === 'covered' ? 2 / 3 : 0.4)), internalF: [boil - 7, boil - 2],
+  };
+}
+
+// The Sourdough Journey 2024: warm dough keeps fermenting in the fridge, so stop it earlier.
+const RISE = [[65, 100], [66, 95], [67, 90], [68, 85], [69, 80], [70, 75], [71, 70], [72, 65],
+  [73, 60], [74, 55], [75, 50], [76, 50], [77, 40], [78, 40], [79, 30], [80, 30]];
+export function targetRise(tempF) {
+  if (tempF <= RISE[0][0]) return 100;
+  for (let i = 1; i < RISE.length; i++) {
+    const [t1, r1] = RISE[i], [t0, r0] = RISE[i - 1];
+    if (tempF <= t1) return Math.round(r0 + (r1 - r0) * (tempF - t0) / (t1 - t0));
+  }
+  return 30;
+}
+
+// Baker's rules of thumb, deliberately mild. The published timings used 10% whole wheat, 2% salt.
+export const doughSpeed = ({ whole, salt, hydration }) =>
+  clamp((1 + 0.003 * (whole - 10)) * (1 - 0.08 * (salt - 2)) * (1 + 0.005 * (hydration - 75)), 0.6, 1.5);
+export const levainSpeed = (hydration, whole) =>
+  clamp((1 + 0.004 * (hydration - 100)) * (1 + 0.003 * whole), 0.6, 1.5);
+
+/** Rule of thumb: stronger and branier flour takes longer to hydrate; rye has little gluten to develop. */
+export function autolyseMinutes({ protein, whole, rye, tempF }) {
+  if (rye >= 50) return 0;
+  const m = (20 + clamp(protein - 10, 0, 5) * 10 + whole * 0.4) * (1 - rye / 100) * (tempF > 80 ? 0.75 : 1);
+  return Math.round(clamp(m, 15, 90) / 5) * 5;
+}
+
+// --- Weights mode ------------------------------------------------------------
+// The user enters grams; the percentages are derived so everything else works the same way.
+export const blankWeights = () => ({ water: null, salt: null, levain: null, seed: null, feedFlour: null, feedWater: null });
+
+function weightErrors(r) {
+  const w = r.weights, errors = [];
+  const all = [...r.flours.map(f => f.weight), ...r.mixins.map(m => m.weight), ...Object.values(w)];
+  if (all.some(v => v != null && !(Number.isFinite(v) && v >= 0))) errors.push('Weights can’t be negative.');
+  if (!(sum(r.flours.map(f => f.weight || 0)) > 0)) errors.push('Enter the flour weight.');
+  if (!(w.water > 0)) errors.push('Enter the water weight.');
+  if (!(w.levain > 0)) errors.push('Enter the weight of levain you added to the dough.');
+  return errors;
+}
+
+/** Percentages for a recipe entered as weights, or null while weights are missing. */
+export function fromWeights(r) {
+  if (weightErrors(r).length) return null;
+  const w = r.weights, added = sum(r.flours.map(f => f.weight || 0));
+  const levain = { ...r.levain, pct: w.levain / added * 100 };
+  if (w.seed > 0) {
+    levain.ratio = (w.feedFlour || 0) / w.seed;
+    levain.hydration = ((w.feedWater || 0) + w.seed / 2) / ((w.feedFlour || 0) + w.seed / 2) * 100;
+  }
+  const levainFlour = w.levain / (1 + levain.hydration / 100), flour = added + levainFlour;
+  const dough = added + w.water + (w.salt || 0) + w.levain + sum(r.mixins.map(m => m.weight || 0));
+  return {
+    weightMode: 'dough', loafWeight: dough / r.loaves, levain,
+    hydration: (w.water + w.levain - levainFlour) / flour * 100, salt: (w.salt || 0) / flour * 100,
+    flours: r.flours.map(f => ({ ...f, pct: (f.weight || 0) / added * 100 })),
+    mixins: r.mixins.map(m => ({ ...m, pct: (m.weight || 0) / flour * 100 })),
+  };
+}
+
+/** Switches a percentage recipe to weights, starting from its calculated weights. */
+export function toWeights(r, digits = 1) {
+  const c = calculate(r), g = x => +x.toFixed(digits);
+  if (c.errors.length) return { ...r, mode: 'weights', weights: blankWeights() };
+  const L = c.levain, shown = r.flours.filter(f => f.pct > 0);
+  return {
+    ...r, mode: 'weights',
+    flours: shown.map((f, n) => ({ ...f, weight: g(c.flours[n].weight) })),
+    mixins: r.mixins.map(m => ({ ...m, weight: g(c.totalFlour * m.pct / 100) })),
+    weights: { water: g(c.water), salt: g(c.salt), levain: g(L.weight), seed: g(L.seed), feedFlour: g(L.feedFlour), feedWater: g(L.feedWater) },
+  };
+}
+
+// --- Plan and practice --------------------------------------------------------
+// A recipe is the ideal. A bake keeps a copy of it as its plan (b.recipe) and what was really weighed out (b.used):
+// {flours, mixins, weights}, laid out like a recipe in weights mode. A blank weight means "as planned".
+const inRange = t => t >= MIN_TEMP && t <= MAX_TEMP;
+
+/** The planned weights for a bake, in weights form. */
+export const plannedWeights = (r, digits) => r.mode === 'weights' ? r : toWeights(r, digits);
+
+/** The recipe with the amounts and room temperature that were really used. May not be calculable. */
+export function madeRecipe(b) {
+  const plan = b.recipe, u = b.used, room = b.actual?.roomTempF;
+  const r = inRange(room) ? { ...plan, roomTempF: room } : plan;
+  if (!u) return r;
+  const weighed = plan.mode === 'weights', p = plannedWeights(plan, 6), flourId = f => [f.type, f.brand, f.name, f.protein].join('|');
+  const rows = [...u.flours, ...u.mixins, ...Object.values(u.weights).map(weight => ({ weight }))];
+  if (rows.every(x => x.weight == null) && u.flours.every((f, i) => !p.flours[i] || flourId(f) === flourId(p.flours[i]))) return r;
+  const fill = (list, planned) => list.map((x, i) => ({ ...x, weight: x.weight ?? planned[i]?.weight ?? 0 }));
+  const weights = Object.fromEntries(Object.keys(blankWeights()).map(k => [k, u.weights[k] ?? p.weights[k] ?? null]));
+  const levain = { ...plan.levain };
+  if (!weighed && ['seed', 'feedFlour', 'feedWater'].every(k => u.weights[k] == null)) {
+    // Built as planned, so keep the plan's exact ratio.
+    weights.seed = weights.feedFlour = weights.feedWater = null;
+    levain.hydration = calculate(plan).levain?.hydration ?? levain.hydration;
+  }
+  const m = { ...r, mode: 'weights', goals: null, levain, flours: fill(u.flours, p.flours), mixins: fill(u.mixins, p.mixins), weights };
+  return { ...m, ...fromWeights(m) };
+}
+/** As madeRecipe, but falls back to the plan while the amounts entered can't be right. */
+export function asMade(b) {
+  const m = madeRecipe(b);
+  return m === b.recipe || !calculate(m).errors.length ? m : b.recipe;
+}
+
+const asPercent = r => r.mode === 'weights' ? { ...r, ...fromWeights(r) } : r;
+const parts = list => list.filter(x => x.pct > 0).map(({ weight, ...x }) => ({ ...x, pct: +x.pct.toFixed(1) }));
+const sameParts = (a, b, tol) => a.length === b.length && a.every((x, i) => Math.abs(x.pct - b[i].pct) <= tol && ['type', 'brand', 'name', 'protein'].every(k => (x[k] ?? null) === (b[i][k] ?? null)));
+// key, label, unit, decimals, smallest difference worth mentioning when comparing a bake, how to read it
+const TRAITS = [
+  ['hydration', 'Hydration', '%', 1, 0.5, r => r.hydration],
+  ['salt', 'Salt', '%', 2, 0.05, r => r.salt],
+  ['levainPct', 'Levain', '%', 1, 0.5, r => r.levain.pct],
+  ['ratio', 'Flour per part starter', '', 2, 0.1, r => r.levain.ratio],
+  ['levainHydration', 'Levain hydration', '%', 0, 2, r => r.levain.hydration],
+  ['loafWeight', 'Weight of each loaf', ' g', 0, 5, r => r.loafWeight],
+  ['tempF', 'Fermentation temperature', 'temp', 1, 2, r => r.fermentTempF ?? r.roomTempF],
+  ['riseTarget', 'Rise at end of bulk', '%', 0, 1, r => r.riseTarget ?? targetRise(r.fermentTempF ?? r.roomTempF)],
+];
+/** What differs between two versions of a recipe, as [{key, label, unit, from, to}]. exact: include tiny differences. */
+export function recipeChanges(a, b, exact) {
+  a = asPercent(a); b = asPercent(b);
+  const out = [];
+  for (const [key, label, unit, digits, min, read] of TRAITS) {
+    if (key === 'riseTarget' && a.riseTarget == null && b.riseTarget == null) continue;
+    const [from, to] = [a, b].map(r => Number.isFinite(read(r)) ? +read(r).toFixed(digits) : null);
+    if (from !== to && (exact || from == null || to == null || Math.abs(from - to) >= min - 1e-9)) out.push({ key, label, unit, from, to });
+  }
+  for (const [key, label] of [['flours', 'Flour'], ['mixins', 'Mix-ins']]) {
+    const from = parts(a[key]), to = parts(b[key]);
+    if (!sameParts(from, to, exact ? 0.04 : 0.5)) out.push({ key, label, unit: 'parts', from, to });
+  }
+  if (a.proof !== b.proof) out.push({ key: 'proof', label: 'Fridge', unit: 'proof', from: a.proof, to: b.proof });
+  return out;
+}
+/** Moves a recipe to the chosen changes, keeping its size and whether it is entered as percentages or weights. */
+export function applyChanges(r, changes) {
+  const p = asPercent(r), out = { ...p, mode: 'percent', levain: { ...p.levain } }, keys = changes.map(c => c.key);
+  for (const { key, to } of changes) {
+    if (key === 'levainPct') out.levain.pct = to;
+    else if (key === 'ratio') out.levain.ratio = to;
+    else if (key === 'levainHydration') out.levain.hydration = to;
+    else if (key === 'tempF') out.fermentTempF = to;
+    else if (key === 'flours') { const rest = sum(to.slice(1).map(f => f.pct)); out.flours = to.map((f, i) => ({ ...f, pct: i ? f.pct : +(100 - rest).toFixed(1) })); }
+    else if (key === 'mixins') out.mixins = to.map(m => ({ ...m }));
+    else out[key] = to;
+  }
+  // Goal times would work the levain out again and undo these.
+  if (keys.includes('levainPct') || keys.includes('ratio')) out.goals = null;
+  if (r.mode !== 'weights') return { ...out, mode: r.mode };
+  const w = toWeights(out);
+  if (!(r.weights.seed > 0)) Object.assign(w.weights, { seed: null, feedFlour: null, feedWater: null });
+  else if (!keys.includes('ratio') && !keys.includes('levainHydration')) {
+    const k = w.weights.levain / r.weights.levain;
+    for (const x of ['seed', 'feedFlour', 'feedWater']) w.weights[x] = r.weights[x] == null ? null : +(r.weights[x] * k).toFixed(1);
+  }
+  return w;
+}
+
+// --- Validation -------------------------------------------------------------
+// Only values that can't be calculated are errors. Unusual values get a suggestion instead.
+const MIN_TEMP = 33, MAX_TEMP = 95;
+export function validate(r) {
+  const errors = [];
+  const check = (v, label, positive) => {
+    if (typeof v !== 'number' || !Number.isFinite(v)) errors.push(`Enter a number for ${label}.`);
+    else if (v < 0 || (positive && v === 0)) errors.push(`The ${label} must be ${positive ? 'more than 0' : '0 or more'}.`);
+  };
+  check(r.loaves, 'number of loaves', true);
+  check(r.loafWeight, 'loaf weight', true);
+  if (r.weightMode === 'baked') { check(r.bakeLoss, 'baking loss'); if (r.bakeLoss >= 100) errors.push('The baking loss must be less than 100%.'); }
+  check(r.hydration, 'hydration', true);
+  check(r.salt, 'salt');
+  check(r.levain.pct, 'levain amount', true);
+  check(r.levain.hydration, 'levain hydration', true);
+  check(r.levain.ratio, 'levain feeding ratio');
+  if (r.proof !== 'room' && r.fridgeHours != null) check(r.fridgeHours, 'hours in the fridge', true);
+  if (r.riseTarget != null) check(r.riseTarget, 'rise target', true);
+  for (const f of r.flours) { check(f.pct, 'flour share'); check(f.protein, 'flour protein'); }
+  for (const m of r.mixins) check(m.pct, 'mix-in amount');
+  if (r.altitudeFt != null && !(r.altitudeFt >= -1500 && r.altitudeFt <= 20000)) errors.push('Enter an altitude between -1,500 and 20,000 ft (-450 and 6,100 m).');
+  if (r.oven?.tempF != null && !(r.oven.tempF >= 300 && r.oven.tempF <= 1000)) errors.push('Enter an oven temperature between 300 and 1,000°F (150 and 540°C).');
+  const total = sum(r.flours.map(f => f.pct));
+  if (Math.abs(total - 100) > 0.05) errors.push(`Flour percentages add up to ${+total.toFixed(1)}%. They need to total 100%.`);
+  const t = r.fermentTempF ?? r.roomTempF;
+  if (!Number.isFinite(t) || t < MIN_TEMP || t > MAX_TEMP) errors.push('Enter a fermentation temperature between 33 and 95°F (1 and 35°C). Yeast can’t raise dough outside that.');
+  return errors;
+}
+
+// Hours after the levain goes in. The published bulk timings also count from that moment.
+const KNEAD_AT = 5 / 60, FOLDS_AT = 0.75;
+
+// --- Recipe -----------------------------------------------------------------
+/** calibration: {bulk, levain, bulkN, levainN}; time multipliers learned from logged bakes. */
+export function calculate(r, calibration = { bulk: 1, levain: 1, bulkN: 0, levainN: 0 }) {
+  const weighed = r.mode === 'weights';
+  if (weighed) {
+    const missing = weightErrors(r);
+    if (missing.length) return { errors: missing };
+    r = { ...r, ...fromWeights(r) };
+  }
+  const errors = validate(r);
+  if (errors.length) return { errors };
+
+  const tempF = r.fermentTempF ?? r.roomTempF;
+  const H = r.hydration / 100, S = r.salt / 100;
+  const p = r.levain.pct / 100, minLh = 0.5 / (0.5 + r.levain.ratio);
+  // The starter's own water sets a floor on how stiff the levain can be.
+  const lh = Math.max(r.levain.hydration / 100, minLh);
+  const mix = sum(r.mixins.map(m => m.pct)) / 100;
+
+  const loafDough = r.weightMode === 'baked' ? r.loafWeight / (1 - r.bakeLoss / 100) : r.loafWeight;
+  const doughWeight = loafDough * r.loaves;
+  const totalFlour = doughWeight / (1 + H + S + mix);
+  const addedFlour = totalFlour / (1 + p / (1 + lh));
+  const levain = addedFlour * p;
+  const levainFlour = levain / (1 + lh), levainWater = levain - levainFlour;
+  const water = totalFlour * H - levainWater;
+  if (water <= 0) return { errors: ['The levain already holds more water than this hydration allows. Use less levain or raise the hydration.'] };
+  const salt = totalFlour * S;
+
+  const flours = r.flours.filter(f => f.pct > 0).map(f => ({
+    ...f, name: f.name || FLOURS[f.type].name, weight: addedFlour * f.pct / 100,
+  }));
+  const wavg = fn => sum(r.flours.map(f => fn(f) * f.pct / 100));
+  // A chosen brand overrides the generic flour's name and protein.
+  const lf = { ...FLOURS[r.levain.flour] };
+  if (r.levain.flourProtein != null) lf.protein = r.levain.flourProtein;
+  if (r.levain.flourName) lf.name = r.levain.flourName;
+  const blend = (dough, lev) => (dough * addedFlour + lev * levainFlour) / totalFlour;
+  const protein = blend(wavg(f => f.protein), lf.protein);
+  const whole = blend(wavg(f => FLOURS[f.type].whole), lf.whole);
+  const rye = blend(wavg(f => FLOURS[f.type].rye ? 100 : 0), lf.rye ? 100 : 0);
+
+  // Levain build, 10% extra for what sticks to the jar. The seed is assumed to be 100% hydration.
+  const build = levain * 1.1;
+  const planned = build / ((0.5 + r.levain.ratio) * (1 + lh));
+  const plan = { build, seed: planned, feedFlour: planned * r.levain.ratio, feedWater: Math.max(0, build - planned * (1 + r.levain.ratio)) };
+  const w = r.weights;
+  const made = weighed && w.seed > 0 ? { build: w.seed + (w.feedFlour || 0) + (w.feedWater || 0), seed: w.seed, feedFlour: w.feedFlour || 0, feedWater: w.feedWater || 0 } : plan;
+
+  const uncertainty = n => n >= 3 ? 0.1 : n ? 0.15 : 0.2;
+  const band = (h, n) => ({ hours: h, low: h * (1 - uncertainty(n)), high: h * (1 + uncertainty(n)) });
+  const basePeak = levainPeakHours(tempF, r.levain.ratio, levainSpeed(lh * 100, lf.whole));
+  const peak = band(basePeak * calibration.levain, calibration.levainN);
+  const rise = r.riseTarget ?? targetRise(tempF);
+  const speed = doughSpeed({ whole, salt: r.salt, hydration: r.hydration });
+  // Thinner air lets the same gas take up more room, so dough reaches a given rise with less fermentation.
+  const air = pressureRatio(r.altitudeFt ?? 0);
+  const fullBulk = bulkHours(tempF, r.levain.pct, rise * air, speed) * calibration.bulk;
+  let warmBulk = fullBulk;
+  let roomProof = bulkHours(tempF, r.levain.pct, rise * 1.6 * air, speed) * calibration.bulk - fullBulk;
+  const fridgeHours = r.proof === 'room' ? 0 : r.fridgeHours ?? (r.proof === 'bulk' ? 12 : 14);
+  let fridgeRise = null;
+  if (r.proof === 'bulk') {
+    // Refrigerate early, so that the rise while cooling brings the dough to its target.
+    const pace = speed / calibration.bulk, rate = growthRate(tempF) * pace;
+    warmBulk = Math.max(Math.min(1, fullBulk), fullBulk - fridgeGrowth(tempF, fridgeHours) * pace / rate);
+    fridgeRise = Math.round(GAS * r.levain.pct * (Math.exp(warmBulk * rate) - 1) / air);
+    // Shaping takes the first hour out of the fridge, while the dough is already warming.
+    roomProof = Math.max(1, warmUpHours(tempF, roomProof * rate / pace) - 1);
+  }
+  const bulk = band(warmBulk, calibration.bulkN);
+
+  const reserve = r.saltAt === 'mix' ? Math.min(water * 0.05, 50) : 0;
+  const autolyseHydration = (water - reserve) / addedFlour * 100;
+  const autolyseMin = autolyseMinutes({ protein, whole, rye, tempF });
+
+  const a = r.advanced ?? {};
+  let waterTempF = null;
+  if (a.targetDoughTempF != null) {
+    // Heat balance: specific heat relative to water is ~0.43 for flour.
+    const fc = addedFlour * 0.43, lc = levainFlour * 0.43 + levainWater;
+    const goal = a.targetDoughTempF - (a.frictionF || 0);
+    waterTempF = (goal * (fc + lc + water) - fc * (a.flourTempF ?? r.roomTempF) - lc * (a.levainTempF ?? tempF)) / water;
+  }
+
+  const lowH = Math.round(60 + (protein - 10) * 3 + whole * 0.08);
+  const warnings = [];
+  if (r.hydration > lowH + 10) warnings.push(`${r.hydration}% hydration is high for this flour. Expect slack, sticky dough. A comfortable range is about ${lowH}–${lowH + 10}%.`);
+  if (r.hydration < lowH - 5) warnings.push(`${r.hydration}% hydration is low for this flour. Expect stiff dough and a tight crumb. A comfortable range is about ${lowH}–${lowH + 10}%.`);
+  if (tempF < 65 || tempF > 80) warnings.push('This temperature is outside the 65–80°F (18–27°C) range of the published timings. Treat the times as rough and watch the dough.');
+  if (r.levain.pct < 5 || r.levain.pct > 20) warnings.push('The published bulk timings cover 5–20% levain. Outside that range the bulk time is an extrapolation.');
+  if (lh > r.levain.hydration / 100 + 1e-6) warnings.push(`With this much starter the levain can’t be stiffer than ${Math.round(lh * 100)}% hydration, so that is used. Feed more flour to go lower.`);
+  if (r.levain.ratio === 0) warnings.push('The starter isn’t being fed, so it needs to be at its peak when you use it.');
+  else if (r.levain.ratio < 1 || r.levain.ratio > 10) warnings.push('The levain peak time is matched to feeds of 1 to 10 parts flour per part starter. Outside that it is a rough estimate.');
+  if (lh < 0.5 || lh > 1.5) warnings.push('Levain hydration is usually 50–150%. Outside that the peak is hard to see and the timing is rough.');
+  if (made !== plan && made.build < levain - 0.5) warnings.push('The levain added to the dough weighs more than the levain you built. Check those weights.');
+  if (r.proof === 'bulk' && fridgeHours < 6) warnings.push('Dough takes about 4 hours to chill through. With under 6 hours in the fridge, go by the rise.');
+  if (r.proof === 'bulk' && tempF < 60) warnings.push('At this temperature cold dough warms and proofs very slowly. The final proof time is rough.');
+  const bake = bakePlan({ doughG: loafDough, altitudeFt: r.altitudeFt ?? 0, convection: r.convection, seaLevelF: r.oven?.tempF ?? DEFAULT_OVEN_F, vessel: r.oven?.vessel });
+  if (bake.ovenF > 500) warnings.push('The suggested oven setting is above 500°F (260°C). Check that your oven, pot and lid handle are rated for it.');
+  if (waterTempF != null && r.knead === 'mixer' && rye < 50 && !a.frictionF) warnings.push('A stand mixer warms the dough. Enter that under Mixer friction in Advanced, or the dough will end up warmer than your target.');
+  if (rye >= 50) warnings.push('Mostly-rye dough does not rise like wheat dough. Judge bulk by surface cracks and bubbles, not % rise.');
+  if (r.salt > 2.5) warnings.push('More than 2.5% salt tastes salty to most people and slows fermentation.');
+  if (r.salt < 1.5) warnings.push('Less than 1.5% salt gives weaker dough and faster fermentation.');
+  if (autolyseMin && autolyseHydration < 50) warnings.push('Most of the water is in the levain, so the autolyse would be very dry. Skip it, or use less levain.');
+  if (waterTempF != null && (waterTempF < 33 || waterTempF > 110)) warnings.push('The target dough temperature needs water that is icy or hot enough to harm the levain. Adjust the target, or warm or cool the flour.');
+
+  // Timeline, in hours from feeding the levain. The autolyse ends as the levain peaks.
+  const mixAt = Math.max(peak.hours, autolyseMin / 60);
+  const bulkEnd = mixAt + bulk.hours;
+  const cold = r.proof === 'bulk';
+  const shapeAt = bulkEnd + (cold ? fridgeHours : 0);
+  const proofStart = shapeAt + (cold ? 1 : 0.75);
+  const steps = [
+    { at: mixAt - peak.hours, key: 'levain' },
+    ...(autolyseMin ? [{ at: mixAt - autolyseMin / 60, key: 'autolyse' }] : []),
+    { at: mixAt, key: 'mix' },
+    // Mostly-rye dough has too little gluten to knead.
+    ...(rye >= 50 ? [] : [{ at: mixAt + KNEAD_AT, key: 'knead' }]),
+    { at: mixAt + FOLDS_AT, key: 'folds' },
+    ...(cold ? [{ at: bulkEnd, key: 'fridge' }] : []),
+    { at: shapeAt, key: 'shape' },
+    { at: proofStart, key: 'proof' },
+    { at: proofStart + (r.proof === 'cold' ? fridgeHours : roomProof), key: 'bake' },
+  ];
+
+  return {
+    errors: [], warnings, tempF, doughWeight, loafDough, totalFlour, addedFlour, flours, water, salt, reserve,
+    mixins: r.mixins.filter(m => m.pct > 0).map(m => ({ ...m, weight: totalFlour * m.pct / 100 })),
+    levain: { weight: levain, flour: levainFlour, water: levainWater, ...made, recorded: made !== plan, hydration: lh * 100, flourName: lf.name },
+    prefermentedPct: levainFlour / totalFlour * 100, protein, whole, rye,
+    comfortableHydration: [lowH, lowH + 10],
+    peak, bulk, rise, roomProof, bake, fridgeRise, fridgeHours, autolyseMin, autolyseHydration, waterTempF, steps,
+  };
+}
+
+// --- Planning from goal times -----------------------------------------------
+/** Finds x in [lo, hi] where the steadily rising or falling f reaches goal. */
+function bisect(f, lo, hi, goal) {
+  const rising = f(hi) > f(lo);
+  for (let i = 0; i < 40; i++) {
+    const mid = Math.sqrt(lo * hi);
+    if ((f(mid) < goal) === rising) lo = mid; else hi = mid;
+  }
+  return Math.sqrt(lo * hi);
+}
+
+/**
+ * Works out the feeding ratio and levain % that meet r.goals, by running calculate() in reverse.
+ * A blank goal leaves its value alone. missed lists goals that no amount can reach, with the reachable range;
+ * the closest amount is used. warmerF/coolerF is a fermentation temperature that would meet the bulk goal
+ * with a usual 5-20% levain, when the solved amount is outside that.
+ */
+export function solveLevain(r, calibration) {
+  const levain = { ...r.levain, pct: r.levain.pct > 0 ? r.levain.pct : 20, ratio: r.levain.ratio > 0 ? r.levain.ratio : 2 };
+  const missed = [], out = { levain, missed, altTempF: null, altPct: null };
+  const read = (what, patch, more) => {
+    const c = calculate({ ...r, ...more, mode: 'percent', levain: { ...levain, ...patch } }, calibration);
+    return c.errors.length ? null : c[what].hours;
+  };
+  const solve = (key, what, goal, lo, hi) => {
+    if (!(goal > 0)) return;
+    const f = x => read(what, { [key]: x });
+    while (hi > lo && f(hi) == null) hi *= 0.8; // a very large levain can hold more water than the dough allows
+    if (hi <= lo || f(lo) == null) return;
+    const ends = [f(lo), f(hi)], shortest = Math.min(...ends), longest = Math.max(...ends);
+    if (goal < shortest || goal > longest) {
+      missed.push({ key, short: goal < shortest, shortest, longest });
+      levain[key] = +((goal < shortest) === (ends[0] < ends[1]) ? lo : hi).toFixed(2);
+    } else levain[key] = +bisect(f, lo, hi, goal).toFixed(2);
+  };
+  solve('ratio', 'peak', r.goals?.levainH, 0.05, 50);
+  solve('pct', 'bulk', r.goals?.bulkH, 0.5, 100);
+  const usual = clamp(levain.pct, 5, 20), goal = r.goals?.bulkH;
+  if (goal > 0 && usual !== levain.pct) {
+    const f = t => read('bulk', { pct: usual }, { fermentTempF: t });
+    if (f(65) != null && goal <= f(65) && goal >= f(80)) { out.altTempF = bisect(f, 65, 80, goal); out.altPct = usual; }
+  }
+  return out;
+}
+
+// --- Learning from bakes ----------------------------------------------------
+export const hoursBetween = (a, b) => {
+  const h = (new Date(b) - new Date(a)) / 36e5;
+  return a && b && h > 0 ? h : null;
+};
+/** Bulk time outside the fridge. */
+export const bulkActual = b => hoursBetween(b.times?.mixed, b.recipe.proof === 'bulk' ? b.times?.fridge : b.times?.bulkEnd);
+export const levainActual = b => hoursBetween(b.times?.fed, b.times?.peaked);
+
+/** Compares logged times with the uncalibrated model at the temperature and rise actually measured. */
+export function calibrate(bakes) {
+  const bulk = [], lev = [];
+  for (const b of [...bakes].sort((x, y) => y.date.localeCompare(x.date))) {
+    const r = asMade(b), base = calculate(r);
+    if (base.errors.length) continue;
+    const bh = bulkActual(b), rise = r.proof === 'bulk' ? b.actual?.fridgeRisePct : b.actual?.risePct;
+    if (bh && rise > 0 && b.actual.doughTempF) {
+      const tempF = clamp(b.actual.doughTempF, MIN_TEMP, MAX_TEMP);
+      bulk.push(Math.log(bh / bulkHours(tempF, r.levain.pct, rise * pressureRatio(r.altitudeFt ?? 0), doughSpeed({ whole: base.whole, salt: r.salt, hydration: r.hydration }))));
+    }
+    const lvh = levainActual(b);
+    if (lvh && base.peak.hours > 0) lev.push(Math.log(lvh / base.peak.hours));
+  }
+  // Latest 10 bakes, pulled toward 1 while there is little data; mistyped times are capped.
+  const factor = v => { const x = v.slice(0, 10).map(k => clamp(k, -0.7, 0.7)); return Math.exp(sum(x) / (x.length + 1)); };
+  return { bulk: factor(bulk), levain: factor(lev), bulkN: Math.min(10, bulk.length), levainN: Math.min(10, lev.length) };
+}
+
+// --- Following a bake -------------------------------------------------------
+/** Which logged time belongs to each timeline step. */
+export const STEP_TIME = { levain: 'fed', autolyse: 'autolyse', peak: 'peaked', mix: 'mixed', knead: 'knead', folds: 'folds', fridge: 'fridge', shape: 'bulkEnd', proof: 'proof', bake: 'baked' };
+// Easy to forget to log, so these pass on their own once their estimated time is gone.
+const PASSES = ['autolyse', 'knead', 'folds'];
+// The levain ripens while the flour rests: both fall between feeding and mixing, in either order.
+const SIDE_BY_SIDE = ['autolyse', 'peak'];
+
+/** The first pair of logged steps in the wrong order, as [earlier step, later step], or null. */
+function clash(T) {
+  for (const order of [['levain', 'peak', 'mix', 'knead', 'folds', 'fridge', 'shape', 'proof', 'bake'], ['levain', 'autolyse', 'mix']]) {
+    const logged = order.filter(k => T[k] != null);
+    const i = logged.findIndex((k, n) => n && T[k] < T[logged[n - 1]]);
+    if (i > 0) return [logged[i - 1], logged[i]];
+  }
+  return null;
+}
+/**
+ * The fewest AM/PM or one-day corrections (up to 3) that put logged steps back in order. Where several would do,
+ * picks the one whose gaps are nearest the plan, then the one that moves later steps. T and planned map step keys to ms. Returns [{key, to}] or null.
+ */
+export function suggestTimeFix(T, planned) {
+  const keys = Object.keys(T), H12 = 432e5;
+  const options = k => [T[k] + (new Date(T[k]).getHours() < 12 ? H12 : -H12), T[k] + 2 * H12, T[k] - 2 * H12];
+  const misfit = t => {
+    const s = keys.filter(k => planned[k] != null).sort((a, b) => planned[a] - planned[b]);
+    return sum(s.slice(1).map((k, i) => Math.abs((t[k] - t[s[i]]) - (planned[k] - planned[s[i]]))));
+  };
+  for (let size = 1; size <= 3; size++) {
+    let best = null;
+    const walk = (from, t, changed) => {
+      if (changed.length === size) {
+        if (!clash(t)) { const score = misfit(t); if (!best || score <= best.score) best = { score, fix: changed.map(key => ({ key, to: t[key] })) }; }
+        return;
+      }
+      for (let i = from; i < keys.length; i++) for (const to of options(keys[i])) walk(i + 1, { ...t, [keys[i]]: to }, [...changed, keys[i]]);
+    };
+    walk(0, T, []);
+    if (best) return best.fix;
+  }
+  return null;
+}
+
+/**
+ * Timeline for a logged bake: logged times where there are any, estimates around them.
+ * A measured dough temperature replaces the planned one from mixing onward.
+ * unanchored: nothing says when the bake happened, so the times are placeholders.
+ */
+export function bakeTimeline(b, calibration, now = Date.now()) {
+  const made = asMade(b), plan = calculate(made, calibration);
+  if (plan.errors.length) return null;
+  const measured = b.actual?.doughTempF;
+  const useMeasured = measured >= MIN_TEMP && measured <= MAX_TEMP;
+  const live = useMeasured ? calculate({ ...made, fermentTempF: measured }, calibration) : plan;
+  const T = Object.fromEntries(Object.entries(b.times ?? {}).filter(([, v]) => v).map(([k, v]) => [k, Date.parse(v)]));
+  const unanchored = !b.planStart && !Object.keys(T).length;
+  const start = b.planStart ? Date.parse(b.planStart) : new Date(`${b.date}T08:00`).getTime() || now;
+
+  const at = (c, k) => c.steps.find(s => s.key === k).at * 36e5;
+  const gap = (c, from, to) => at(c, to) - at(c, from);
+  const cold = b.recipe.proof === 'bulk';
+  const bulkMs = live.bulk.hours * 36e5;
+  // Work back from the earliest logged step when the ones before it weren't logged.
+  const proof0 = T.proof ?? (T.baked != null ? T.baked - gap(live, 'proof', 'bake') : null);
+  const shape0 = T.bulkEnd ?? (proof0 != null ? proof0 - gap(live, 'shape', 'proof') : null);
+  const bulkStop = cold ? T.fridge ?? (shape0 != null ? shape0 - gap(live, 'fridge', 'shape') : null) : shape0;
+  const peakGap = gap(plan, 'levain', 'mix'), restMs = plan.autolyseMin * 6e4;
+  const rested = T.autolyse != null ? T.autolyse + restMs : -Infinity;
+  const mix = T.mixed ?? (T.knead != null ? T.knead - KNEAD_AT * 36e5
+    : T.folds != null ? T.folds - FOLDS_AT * 36e5
+    : T.peaked != null ? Math.max(T.peaked, rested)
+    : T.fed != null ? Math.min(Math.max(T.fed + peakGap, rested), bulkStop ?? Infinity)
+    : T.autolyse != null ? rested
+    : bulkStop != null ? bulkStop - bulkMs : start + peakGap);
+
+  // First estimate for each step, then hold every estimate between the logged steps around it.
+  const t = { mix };
+  t.levain = Math.min(mix - peakGap, T.autolyse ?? Infinity, T.peaked ?? Infinity);
+  t.peak = Math.min((T.fed ?? t.levain) + peakGap, mix);
+  t.autolyse = mix - restMs;
+  t.knead = mix + KNEAD_AT * 36e5;
+  t.folds = mix + FOLDS_AT * 36e5;
+  if (cold) t.fridge = bulkStop ?? mix + bulkMs;
+  t.shape = cold ? (T.fridge ?? t.fridge) + gap(live, 'fridge', 'shape') : bulkStop ?? mix + bulkMs;
+  t.proof = proof0 ?? (T.bulkEnd ?? t.shape) + gap(live, 'shape', 'proof');
+  t.bake = (T.proof ?? t.proof) + gap(live, 'proof', 'bake');
+
+  const keys = plan.steps.map(s => s.key);
+  if (made.levain.ratio > 0 || T.peaked != null) keys.splice(keys.indexOf('mix'), 0, 'peak');
+  const steps = keys.map(key => ({ key, time: T[STEP_TIME[key]] ?? t[key], logged: T[STEP_TIME[key]] != null }));
+  const beside = s => SIDE_BY_SIDE.includes(s.key);
+  let limit = Infinity, side = Infinity;
+  for (const s of [...steps].reverse()) {
+    if (s.key === 'levain') limit = Math.min(limit, side);
+    if (!s.logged) s.time = Math.min(s.time, limit);
+    if (beside(s)) side = Math.min(side, s.time); else limit = Math.min(limit, s.time);
+  }
+  limit = side = -Infinity;
+  for (const s of steps) {
+    if (s.key === 'mix') limit = Math.max(limit, side);
+    if (!s.logged) s.time = Math.max(s.time, limit);
+    if (beside(s)) side = Math.max(side, s.time); else limit = Math.max(limit, s.time);
+  }
+  const p = steps.findIndex(s => s.key === 'peak');
+  if (p > 0 && steps[p - 1].key === 'autolyse' && steps[p].time < steps[p - 1].time) steps.splice(p - 1, 2, steps[p], steps[p - 1]);
+
+  // Logging a step means the ones before it are over, but autolyse and peak say nothing about each other.
+  const last = steps.findLastIndex(s => s.logged), mixIndex = steps.findIndex(s => s.key === 'mix');
+  steps.forEach((s, i) => {
+    const before = beside(s) ? steps[0] : steps[i - 1];
+    s.done = s.logged || (i < last && (!beside(s) || last >= mixIndex)) || (!unanchored && PASSES.includes(s.key) && s.time <= now && Boolean(before?.done));
+  });
+  const next = steps.find(s => !s.done);
+  if (next) next.next = true;
+  const byStep = Object.fromEntries(steps.filter(s => s.logged).map(s => [s.key, T[STEP_TIME[s.key]]]));
+  const outOfOrder = clash(byStep);
+  const planned = Object.fromEntries(live.steps.map(s => [s.key, s.at * 36e5]));
+  planned.peak = planned.mix;
+  const fix = outOfOrder && suggestTimeFix(byStep, planned);
+  return { steps, plan, live, measured: useMeasured && measured !== plan.tempF ? measured : null, outOfOrder, fix, unanchored };
+}
+
+export const RATINGS = { crumb: 'Crumb', spring: 'Oven spring', crust: 'Crust', flavor: 'Flavor' };
+export function score(b) {
+  const v = Object.keys(RATINGS).map(k => b.ratings?.[k]).filter(Boolean);
+  return v.length ? sum(v) / v.length : null;
+}
+
+/** Next-bake advice. The ±10 point rise step follows The Sourdough Journey's two-factor method. */
+export function advise(b) {
+  const out = [], c = calculate(b.recipe);
+  if (c.errors.length) return { tips: out, changes: {} };
+  const changes = {}, a = b.actual ?? {}, reached = a.risePct || c.rise;
+  if (b.proofing === 'under') { changes.riseTarget = clamp(Math.round(reached + 10), 10, 200); out.push(`Underproofed at ${reached}% rise. Let bulk run to about ${changes.riseTarget}% next time.`); }
+  if (b.proofing === 'over') { changes.riseTarget = clamp(Math.round(reached - 10), 10, 200); out.push(`Overproofed at ${reached}% rise. End bulk at about ${changes.riseTarget}% next time.`); }
+  if (b.proofing === 'right') { changes.riseTarget = clamp(Math.round(reached), 10, 200); out.push(`Fermentation was right at ${reached}% rise. Keep that target and change only one other thing.`); }
+  if (a.doughTempF && Math.abs(a.doughTempF - c.tempF) >= 2 && a.doughTempF >= MIN_TEMP && a.doughTempF <= MAX_TEMP) {
+    changes.fermentTempF = a.doughTempF;
+    out.push({ planned: c.tempF, measured: a.doughTempF });
+  }
+  return { tips: out, changes };
+}
+
+export const FACTORS = [
+  ['Hydration', '%', b => b.recipe.hydration],
+  ['Salt', '%', b => b.recipe.salt],
+  ['Levain', '%', b => b.recipe.levain.pct],
+  ['Protein', '%', (b, c) => c.protein],
+  ['Whole grain', '%', (b, c) => c.whole],
+  ['Dough temperature', 'temp', b => b.actual?.doughTempF],
+  ['Rise at end of bulk', '%', b => b.actual?.risePct],
+  ['Bulk time outside the fridge', 'h', b => bulkActual(b)],
+  ['Indoor humidity', '%', b => b.actual?.humidity],
+  ['Oven setting', 'temp', b => b.actual?.ovenF],
+  ['Bake time', ' min', b => b.actual?.bakeMin],
+  ['Temperature inside the loaf', 'temp', b => b.actual?.internalF],
+  ['pH at end of bulk', '', b => b.actual?.ph],
+];
+export const factorValues = b => {
+  b = { ...b, recipe: asMade(b) };
+  const c = calculate(b.recipe);
+  return FACTORS.map(([label, unit, fn]) => ({ label, unit, value: c.errors.length ? null : fn(b, c) ?? null }));
+};

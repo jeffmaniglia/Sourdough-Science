@@ -1,0 +1,356 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues } from '../public/calc.js';
+import { BRANDS } from '../public/brands.js';
+
+const near = (a, b, tol = 0.01) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`);
+const recipe = (o = {}) => ({ ...defaultRecipe(), ...o });
+
+test('weights add up and true hydration and salt include the levain', () => {
+  for (const lh of [50, 100, 125]) {
+    const r = recipe({ loaves: 2, hydration: 78, mixins: [{ name: 'Seeds', pct: 10 }], levain: { pct: 18, hydration: lh, ratio: 3, flour: 'rye' } });
+    const c = calculate(r);
+    const flour = c.flours.reduce((a, f) => a + f.weight, 0);
+    near(flour + c.water + c.salt + c.levain.weight + c.mixins[0].weight, 1800);
+    near((c.water + c.levain.water) / (flour + c.levain.flour) * 100, 78);
+    near(c.salt / (flour + c.levain.flour) * 100, 2);
+    near(c.levain.weight / flour * 100, 18);
+    // the build really has the requested hydration, counting the 100% hydration seed
+    const L = c.levain;
+    near((L.feedWater + L.seed / 2) / (L.feedFlour + L.seed / 2) * 100, lh);
+    assert.ok(L.feedWater > 0);
+  }
+});
+
+test('baked weight target allows for baking loss', () => {
+  near(calculate(recipe({ weightMode: 'baked', loafWeight: 850, bakeLoss: 15 })).doughWeight, 1000);
+});
+
+test('bulk model reproduces the published timetable within 16%', () => {
+  const rows = { 66: [[20, 13, 14.5], [15, 14.5, 16.5], [10, 17, 18.5], [5, 18.5, 20]], 68: [[20, 12, 14], [15, 13.5, 15.5], [10, 15.5, 17.5], [5, 18, 19.5]],
+    70: [[20, 11.5, 13], [15, 13, 15], [10, 15, 17], [5, 17.5, 19]], 72: [[20, 10.5, 11.5], [15, 12.5, 13.5], [10, 14, 15], [5, 16.5, 17.5]], 74: [[20, 8.5, 9.5], [15, 10.5, 11.5], [10, 12.5, 14], [5, 14, 15.5]] };
+  for (const [t, rs] of Object.entries(rows)) for (const [s, h75, h100] of rs) {
+    near(bulkHours(+t, s, 75) / h75, 1, 0.16);
+    near(bulkHours(+t, s, 100) / h100, 1, 0.16);
+  }
+  near(bulkHours(80, 20, 30), 5.5, 0.5);
+});
+
+test('levain peaks match the 78°F feeding trials', () => {
+  near(levainPeakHours(78, 1), 5, 1);
+  assert.ok(levainPeakHours(78, 2) > 4 && levainPeakHours(78, 2) < 8);
+  assert.ok(levainPeakHours(78, 4) > 8 && levainPeakHours(78, 4) < 12);
+});
+
+test('rise target falls as dough gets warmer', () => {
+  assert.equal(targetRise(70), 75); assert.equal(targetRise(75), 50); assert.equal(targetRise(80), 30); assert.equal(targetRise(60), 100);
+});
+
+test('autolyse responds to flour', () => {
+  const f = o => autolyseMinutes({ protein: 12, whole: 0, rye: 0, tempF: 74, ...o });
+  assert.ok(f({ protein: 14 }) > f({ protein: 11 })); assert.ok(f({ whole: 100 }) > f({})); assert.equal(f({ rye: 80 }), 0);
+});
+
+test('water is held back only when salt goes in with the levain', () => {
+  const a = calculate(recipe()), m = calculate(recipe({ saltAt: 'mix' }));
+  assert.equal(a.reserve, 0); near(m.reserve, m.water * 0.05); near(a.water, m.water);
+  assert.equal(calculate(recipe({ saltAt: undefined })).reserve, 0);
+});
+
+test('boiling point and doneness fall with altitude', () => {
+  near(boilingF(0), 212, 0.1); near(boilingF(2000), 208.3, 0.4); near(boilingF(5000), 202.9, 0.4); near(boilingF(7500), 198.3, 0.5);
+  const at = ft => bakePlan({ doughG: 900, altitudeFt: ft });
+  near(at(0).internalF[0], 205, 0.2); near(at(0).internalF[1], 210, 0.2);
+  // Reported by readers of The Perfect Loaf: can't pass 197 at 7,500 ft; aims for 190-195 at 9,000 ft.
+  assert.ok(at(7500).internalF[1] <= 197); assert.ok(at(9000).internalF[0] < 195 && at(9000).internalF[1] > 190);
+});
+
+test('oven setting and time respond to altitude, fan and weight', () => {
+  const k = o => bakePlan({ doughG: 900, ...o });
+  assert.equal(k({}).ovenF, 450); assert.equal(k({ altitudeFt: 2500 }).ovenF, 450); assert.equal(k({ altitudeFt: 3000 }).ovenF, 465); assert.equal(k({ altitudeFt: 5000 }).ovenF, 475); assert.equal(k({ altitudeFt: 9000 }).ovenF, 475);
+  assert.equal(k({ convection: true }).ovenF, 425); near(k({ convection: true }).minutes, k({}).minutes);
+  assert.ok(k({ altitudeFt: 5000 }).minutes < k({}).minutes && k({ altitudeFt: 5000 }).minutes > k({}).minutes * 0.73);
+  assert.ok(k({ doughG: 500 }).minutes < k({}).minutes);
+});
+
+test('altitude shortens bulk, and calibration accounts for it', () => {
+  const lo = calculate(recipe()), hi = calculate(recipe({ altitudeFt: 5000 }));
+  assert.equal(hi.rise, lo.rise); assert.ok(hi.bulk.hours < lo.bulk.hours && hi.bulk.hours > lo.bulk.hours * 0.85); near(hi.water, lo.water);
+  assert.deepEqual(calculate(recipe({ altitudeFt: undefined, oven: undefined })).errors, []);
+  const b = bake(hi.bulk.hours, { recipe: recipe({ altitudeFt: 5000 }) }); b.actual.risePct = hi.rise; near(calibrate([b]).bulk, 1, 0.01);
+  const cb = calculate(recipe({ altitudeFt: 5000, proof: 'bulk' })); assert.ok(cb.fridgeRise > 0 && cb.fridgeRise < cb.rise);
+  assert.ok(calculate(recipe({ altitudeFt: 90000 })).errors.length);
+});
+
+test('water temperature satisfies the heat balance', () => {
+  const c = calculate(recipe({ roomTempF: 76, advanced: { targetDoughTempF: 76 } }));
+  near(c.waterTempF, 76);
+  assert.ok(calculate(recipe({ roomTempF: 68, advanced: { targetDoughTempF: 76 } })).waterTempF > 76);
+});
+
+test('bad input is reported, not calculated', () => {
+  assert.match(calculate(recipe({ flours: [{ type: 'bread', pct: 80, protein: 12 }] })).errors[0], /total 100%/);
+  assert.ok(calculate(recipe({ hydration: null })).errors.length);
+  assert.ok(calculate(recipe({ hydration: 45, levain: { pct: 60, hydration: 150, ratio: 2, flour: 'bread' } })).errors.length === 0);
+});
+
+test('unusual values calculate with a suggestion instead of an error', () => {
+  const lev = o => ({ pct: 20, hydration: 100, ratio: 2, flour: 'bread', ...o });
+  for (const o of [{ levain: lev({ ratio: 0.25 }) }, { levain: lev({ ratio: 0 }) }, { levain: lev({ pct: 80 }) }, { levain: lev({ pct: 0.5 }) }, { levain: lev({ ratio: 50 }) }, { salt: 8 }, { hydration: 130 }, { roomTempF: 40 }]) {
+    const c = calculate(recipe(o));
+    assert.deepEqual(c.errors, [], JSON.stringify(o)); assert.ok(c.warnings.length, JSON.stringify(o));
+    assert.ok(Number.isFinite(c.bulk.hours) && Number.isFinite(c.peak.hours) && c.levain.feedWater >= 0);
+  }
+  const L = calculate(recipe({ levain: lev({ ratio: 0.5 }) })).levain;
+  near(L.feedFlour / L.seed, 0.5); near(L.seed + L.feedFlour + L.feedWater, L.build);
+});
+
+test('a levain too stiff for its starter uses the stiffest possible and still adds up', () => {
+  const c = calculate(recipe({ levain: { pct: 20, hydration: 50, ratio: 0.25, flour: 'bread' } })), L = c.levain;
+  near(L.hydration, 66.67); near(L.feedWater, 0); near(L.seed + L.feedFlour, L.build);
+  near((c.water + L.water) / c.totalFlour * 100, 75);
+});
+
+const weighed = (o = {}) => recipe({ mode: 'weights', loaves: 2, flours: [{ type: 'bread', protein: 12.7, weight: 800 }, { type: 'ww', protein: 14, weight: 200 }],
+  weights: { water: 700, salt: 20, levain: 200, seed: 100, feedFlour: 50, feedWater: 50 }, ...o });
+
+test('weights mode derives true percentages and returns the entered weights', () => {
+  const p = fromWeights(weighed()), c = calculate(weighed());
+  near(p.hydration, 800 / 1100 * 100); near(p.salt, 20 / 1100 * 100); near(p.levain.pct, 20); near(p.levain.ratio, 0.5); near(p.levain.hydration, 100);
+  assert.deepEqual(c.errors, []);
+  near(c.water, 700); near(c.salt, 20); near(c.levain.weight, 200); near(c.flours[0].weight, 800); near(c.doughWeight, 1920); near(c.loafDough, 960);
+  assert.equal(c.levain.seed, 100);
+});
+
+test('weights mode copes with gaps and reports what is missing', () => {
+  const w = weighed().weights;
+  assert.equal(calculate(weighed({ weights: { ...w, seed: null, feedFlour: null, feedWater: null } })).errors.length, 0);
+  assert.equal(calculate(weighed({ weights: blankWeights() })).errors.length, 2);
+  assert.match(calculate(weighed({ weights: { ...w, levain: 300 } })).warnings.join(), /more than the levain you built/);
+});
+
+test('percentages convert to weights and back', () => {
+  const r = recipe({ hydration: 78, mixins: [{ name: 'Seeds', pct: 8 }] }), p = fromWeights(toWeights(r));
+  near(p.hydration, 78, 0.1); near(p.salt, 2, 0.05); near(p.levain.pct, 20, 0.1); near(p.levain.ratio, 2, 0.02); near(p.mixins[0].pct, 8, 0.05); near(p.loafWeight, 900, 0.5);
+});
+
+const bake = (hours, o = {}) => {
+  const t0 = Date.parse('2026-01-01T08:00Z');
+  return { date: '2026-01-01', recipe: recipe(), actual: { doughTempF: 74, risePct: 55 }, times: { mixed: new Date(t0).toISOString(), bulkEnd: new Date(t0 + hours * 36e5).toISOString() }, ...o };
+};
+
+test('calibration learns a fast starter and ignores incomplete bakes', () => {
+  const base = calculate(recipe()).bulk.hours;
+  const cal = calibrate(Array(5).fill(bake(base * 0.8)));
+  assert.ok(cal.bulk > 0.8 && cal.bulk < 0.86); assert.equal(cal.bulkN, 5);
+  assert.ok(calculate(recipe(), cal).bulk.hours < base);
+  assert.equal(calibrate([bake(5, { actual: {} })]).bulkN, 0);
+});
+
+test('fridge options change the schedule', () => {
+  const get = (proof, o) => calculate(recipe({ proof, ...o })), at = (c, k) => c.steps.find(s => s.key === k)?.at;
+  const room = get('room'), cold = get('cold'), bulk = get('bulk');
+  near(at(cold, 'bake') - at(cold, 'proof'), 14); near(at(get('cold', { fridgeHours: 20 }), 'bake') - at(cold, 'bake'), 6);
+  assert.ok(at(room, 'bake') < at(cold, 'bake')); assert.equal(at(room, 'fridge'), undefined); assert.equal(at(cold, 'fridge'), undefined);
+  near(at(bulk, 'shape') - at(bulk, 'fridge'), 12);
+  assert.ok(bulk.bulk.hours < room.bulk.hours && bulk.fridgeRise > 0 && bulk.fridgeRise < bulk.rise);
+  assert.ok(bulk.roomProof > room.roomProof, 'cold dough proofs longer');
+  for (const t of [40, 55, 65, 74, 80, 95]) for (const p of [2, 20, 60]) {
+    const c = get('bulk', { roomTempF: t, levain: { pct: p, hydration: 100, ratio: 2, flour: 'bread' } });
+    assert.ok(c.errors.length === 0 && c.bulk.hours > 0 && Number.isFinite(c.roomProof) && c.fridgeRise <= c.rise, `${t}F ${p}%`);
+  }
+});
+
+test('dough stops rising once chilled', () => {
+  near(fridgeGrowth(74, 8), fridgeGrowth(74, 24)); assert.ok(fridgeGrowth(80, 12) > fridgeGrowth(68, 12)); assert.equal(fridgeGrowth(40, 12), 0);
+});
+
+test('fridge time never counts as fermentation speed', () => {
+  const r = recipe({ proof: 'bulk' }), c = calculate(r), b = bake(20, { recipe: r });
+  assert.equal(calibrate([b]).bulkN, 0);
+  b.times.fridge = new Date(Date.parse(b.times.mixed) + c.bulk.hours * 36e5).toISOString(); b.actual.fridgeRisePct = c.fridgeRise;
+  const k = calibrate([b]); assert.equal(k.bulkN, 1); near(k.bulk, 1, 0.02);
+});
+
+const H = 36e5, T0 = Date.parse('2026-03-01T08:00Z');
+const live = (times, o = {}) => bakeTimeline({ recipe: recipe(o.recipe), actual: o.actual ?? {}, planStart: o.planStart, times: Object.fromEntries(Object.entries(times).map(([k, h]) => [k, new Date(T0 + h * H).toISOString()])) }, undefined, o.now ?? T0);
+const step = (tl, k) => tl.steps.find(s => s.key === k), hour = (tl, k) => (step(tl, k).time - T0) / H;
+
+test('bake timeline follows logged times', () => {
+  const c = calculate(recipe()), planned = live({}, { planStart: new Date(T0).toISOString() });
+  c.steps.forEach(s => near(hour(planned, s.key), s.at, 1e-6)); near(hour(planned, 'peak'), hour(planned, 'mix'), 1e-6); assert.equal(planned.steps[0].next, true);
+  const late = live({ fed: 0, mixed: 12 });
+  near(hour(late, 'mix'), 12); near(hour(late, 'shape'), 12 + c.bulk.hours, 1e-6); near(hour(late, 'autolyse'), 12 - c.autolyseMin / 60, 1e-6);
+  assert.ok(step(late, 'autolyse').done && !step(late, 'autolyse').logged); assert.ok(step(late, 'knead').next);
+  assert.ok(step(live({ fed: 0, mixed: 12 }, { now: T0 + 13 * H }), 'shape').next, 'folds pass on their own');
+  near(hour(live({ fed: 0, peaked: 5 }), 'mix'), 5);
+});
+
+test('bake timeline works back from later steps and uses the measured temperature', () => {
+  const c = calculate(recipe());
+  near(hour(live({ bulkEnd: 20 }), 'mix'), 20 - c.bulk.hours, 1e-6); near(hour(live({ baked: 40 }), 'proof'), 26, 1e-6);
+  assert.ok(hour(live({ mixed: 0 }, { actual: { doughTempF: 80 } }), 'shape') < hour(live({ mixed: 0 }), 'shape'));
+  const cold = live({ mixed: 0, fridge: 5 }, { recipe: { proof: 'bulk' } }); near(hour(cold, 'shape'), 17, 1e-6); assert.ok(step(cold, 'shape').next);
+  assert.ok(live({ mixed: 5, bulkEnd: 2 }).outOfOrder); assert.equal(live({}).unanchored, true); assert.equal(live({ fed: 0 }).unanchored, false);
+  assert.ok(live({ autolyse: 9, mixed: 8 }).outOfOrder);
+  near(hour(live({ autolyse: 3 }), 'mix'), 3 + c.autolyseMin / 60, 1e-6); near(hour(live({ folds: 3 }), 'mix'), 2.25, 1e-6); near(hour(live({ knead: 3 }), 'mix'), 3 - 5 / 60, 1e-6);
+  assert.deepEqual(live({ fed: 0, peaked: 5, mixed: 12 }).steps.slice(0, 4).map(s => s.key), ['levain', 'peak', 'autolyse', 'mix']);
+  for (const times of [{ fed: 0 }, { autolyse: 7 }, { peaked: 8 }, { folds: 9 }, { fed: 0, bulkEnd: 10 }, { fed: 0, folds: 4 }, { mixed: 8 }, { fridge: 15 }, { bulkEnd: 27 }, { proof: 28 }, { baked: 31 }]) for (const proof of ['room', 'cold', 'bulk']) {
+    if (times.fridge && proof !== 'bulk') continue;
+    const tl = live(times, { recipe: { proof } }); tl.steps.forEach((s, i) => assert.ok(Number.isFinite(s.time) && (!i || s.time >= tl.steps[i - 1].time), JSON.stringify([times, proof, s.key])));
+  }
+});
+
+test('estimates always fall between the logged steps around them', () => {
+  const keys = ['fed', 'peaked', 'mixed', 'knead', 'folds', 'fridge', 'bulkEnd', 'proof', 'baked'];
+  for (const proof of ['room', 'cold', 'bulk']) for (const spacing of [0.1, 3, 40]) for (const a of keys) for (const z of [...keys, 'autolyse']) {
+    if (proof !== 'bulk' && [a, z].includes('fridge')) continue;
+    if (z !== 'autolyse' && keys.indexOf(z) <= keys.indexOf(a)) continue;
+    const times = z === 'autolyse' ? (a === 'fed' ? { fed: 0, autolyse: spacing } : a === 'mixed' ? { autolyse: 0, mixed: spacing } : null) : { [a]: 0, [z]: spacing };
+    if (!times) continue;
+    const tl = live(times, { recipe: { proof } }); assert.equal(tl.outOfOrder, null);
+    tl.steps.forEach((s, i) => assert.ok(!i || s.time >= tl.steps[i - 1].time, JSON.stringify([times, proof, s.key])));
+    for (const [k, v] of Object.entries(times)) near(hour(tl, { fed: 'levain', peaked: 'peak', mixed: 'mix', bulkEnd: 'shape', baked: 'bake' }[k] ?? k), v, 1e-6);
+  }
+});
+
+test('kneading comes between mixing and folds, except for mostly rye', () => {
+  const keys = c => c.steps.map(s => s.key), k = keys(calculate(recipe()));
+  assert.equal(k[k.indexOf('mix') + 1], 'knead'); assert.equal(k[k.indexOf('knead') + 1], 'folds');
+  assert.ok(!keys(calculate(recipe({ flours: [{ type: 'rye', pct: 100, protein: 9 }] }))).includes('knead'));
+});
+
+test('mixer friction reminder appears only when it matters', () => {
+  const has = o => calculate(recipe(o)).warnings.some(w => w.includes('Mixer friction'));
+  const advanced = { targetDoughTempF: 76, frictionF: 0 };
+  assert.ok(has({ knead: 'mixer', advanced })); assert.ok(!has({ knead: 'hand', advanced })); assert.ok(!has({ knead: 'mixer' }));
+  assert.ok(!has({ knead: 'mixer', advanced: { ...advanced, frictionF: 4 } }));
+});
+
+test('goal times solve for the ratio and levain amount', () => {
+  const cals = [undefined, { bulk: 0.8, levain: 1.2, bulkN: 5, levainN: 5 }];
+  for (const cal of cals) for (const o of [{}, { roomTempF: 68, altitudeFt: 6000 }, { proof: 'bulk' }, { hydration: 85, salt: 2.4, levain: { pct: 20, hydration: 60, ratio: 2, flour: 'rye' } }]) {
+    const base = calculate(recipe(o), cal), goals = { levainH: base.peak.hours * 1.2, bulkH: base.bulk.hours * 1.15 };
+    const r = recipe({ ...o, goals }), s = solveLevain(r, cal), c = calculate({ ...r, levain: s.levain }, cal);
+    assert.equal(s.missed.length, 0); near(c.peak.hours, goals.levainH, 0.05); near(c.bulk.hours, goals.bulkH, 0.05);
+    assert.ok(s.levain.ratio > r.levain.ratio && s.levain.pct < r.levain.pct);
+  }
+});
+
+test('goals: blanks, out of reach, and the temperature alternative', () => {
+  const s = goals => solveLevain(recipe({ goals }));
+  assert.deepEqual(s({ levainH: null, bulkH: null }).levain, recipe().levain);
+  assert.equal(s({ levainH: 6, bulkH: null }).levain.pct, 20);
+  const quick = s({ levainH: null, bulkH: 0.5 }); assert.equal(quick.missed[0].key, 'pct'); assert.ok(quick.missed[0].short && quick.levain.pct > 90);
+  const slow = s({ levainH: 300, bulkH: null }); assert.ok(!slow.missed[0].short); assert.equal(slow.levain.ratio, 50);
+  const fast = s({ levainH: null, bulkH: 6.5 }); assert.ok(fast.levain.pct > 20 && fast.altPct === 20 && fast.altTempF > 74);
+  near(calculate(recipe({ fermentTempF: fast.altTempF })).bulk.hours, 6.5, 0.4);
+  assert.ok(solveLevain(recipe({ goals: { levainH: 6, bulkH: 6 }, hydration: null })).levain.pct > 0, 'survives a half-typed recipe');
+  assert.ok(solveLevain(recipe({ goals: { levainH: 6, bulkH: 3 }, hydration: 50, levain: { pct: 20, hydration: 150, ratio: 2, flour: 'bread' } })).levain.pct > 0);
+});
+
+test('protein from a nutrition label', () => {
+  const us = labelProtein(4, 30); near(us.pct, 13.33); near(us.low, 11.67); near(us.high, 15); assert.ok(us.rounded);
+  const eu = labelProtein(12.5, 100); near(eu.pct, 12.5); near(eu.low, 12.5); assert.ok(!eu.rounded); assert.ok(!labelProtein(13, 100).rounded);
+  for (const bad of [[null, 30], [4, null], [0, 30], [40, 30], [4, 0], [-1, 30]]) assert.equal(labelProtein(...bad), null);
+});
+
+test('autolyse and levain peak are independent of each other', () => {
+  const s = (times, k, o) => step(live(times, o), k), order = (times, o) => live(times, o).steps.slice(1, 3).map(x => x.key);
+  // logging one never marks the other as done
+  assert.ok(!s({ fed: 0, autolyse: 3 }, 'peak').done); assert.ok(!s({ fed: 0, autolyse: 12 }, 'peak').done); assert.ok(s({ fed: 0, autolyse: 12 }, 'peak').next);
+  assert.ok(!s({ fed: 0, peaked: 5 }, 'autolyse').done);
+  // an unlogged peak doesn't hold up the autolyse
+  assert.ok(s({ fed: 0, mixed: 12 }, 'autolyse').done); assert.ok(s({ fed: 0 }, 'autolyse', { now: T0 + 30 * H }).done); assert.ok(!s({ fed: 0 }, 'peak', { now: T0 + 30 * H }).done);
+  // either order, and either logged time, is kept without a warning
+  assert.deepEqual(order({ fed: 0, autolyse: 6, peaked: 8 }), ['autolyse', 'peak']); assert.deepEqual(order({ fed: 0, autolyse: 8, peaked: 6 }), ['peak', 'autolyse']);
+  for (const times of [{ fed: 0, autolyse: 6, peaked: 8, mixed: 9 }, { fed: 0, autolyse: 8, peaked: 6, mixed: 9 }]) {
+    const tl = live(times); assert.equal(tl.outOfOrder, null); near(hour(tl, 'autolyse'), times.autolyse); near(hour(tl, 'peak'), times.peaked);
+  }
+  // logging the autolyse leaves the peak estimate alone, and the reverse
+  near(hour(live({ fed: 0, mixed: 12 }), 'peak'), hour(live({ fed: 0, mixed: 12, autolyse: 2 }), 'peak'), 1e-6);
+  near(hour(live({ fed: 0, mixed: 12 }), 'autolyse'), hour(live({ fed: 0, mixed: 12, peaked: 11.8 }), 'autolyse'), 1e-6);
+  for (const k of ['autolyse', 'peak']) assert.ok(s({ mixed: 12 }, k).done);
+});
+
+test('out-of-order times get the likely correction', () => {
+  const at = (d, h, m = 0) => new Date(2026, 11, d, h, m).getTime(), h = 36e5;
+  const planned = { levain: 0, autolyse: 7 * h, peak: 7.8 * h, mix: 7.8 * h, knead: 7.9 * h, folds: 8.5 * h, shape: 16 * h, proof: 17 * h, bake: 31 * h };
+  const fix = T => suggestTimeFix(T, planned);
+  // 12:30 and 12:45 AM entered for early afternoon
+  assert.deepEqual(fix({ levain: at(31, 8), autolyse: at(31, 8), peak: at(31, 0, 30), mix: at(31, 0, 45) }), [{ key: 'peak', to: at(31, 12, 30) }, { key: 'mix', to: at(31, 12, 45) }]);
+  // overnight levain with the next morning's date missed
+  assert.deepEqual(fix({ levain: at(30, 22), mix: at(30, 7) }), [{ key: 'mix', to: at(31, 7) }]);
+  assert.equal(fix({ levain: at(30, 8), mix: at(10, 8) }), null);
+  const b = { recipe: recipe(), actual: {}, times: { fed: new Date(at(31, 8)).toISOString(), mixed: new Date(at(31, 0, 45)).toISOString() } }, tl = bakeTimeline(b);
+  assert.deepEqual(tl.outOfOrder, ['levain', 'mix']); assert.equal(tl.fix.length, 1);
+});
+
+test('brand list is consistent', () => {
+  assert.equal(new Set(BRANDS.map(b => b.id)).size, BRANDS.length);
+  for (const b of BRANDS) {
+    assert.ok(FLOURS[b.type] && !FLOURS[b.id] && b.brand && b.name && ['miller', 'other'].includes(b.basis), b.id);
+    assert.ok(b.protein > 5 && b.protein < 16, b.id);
+    if (b.range) near(b.protein, (b.range[0] + b.range[1]) / 2, 0.06);
+  }
+});
+
+test('a branded levain flour overrides the generic one', () => {
+  const lev = o => ({ pct: 20, hydration: 100, ratio: 2, flour: 'bread', ...o });
+  const plain = calculate(recipe()), brand = calculate(recipe({ levain: lev({ flourName: 'Mill X', flourProtein: 14 }) }));
+  assert.equal(brand.levain.flourName, 'Mill X'); assert.ok(brand.protein > plain.protein);
+  assert.equal(calculate(recipe({ levain: lev({ flourName: null, flourProtein: null }) })).protein, plain.protein);
+  assert.equal(FLOURS.bread.name, 'Bread flour');
+});
+
+test('advice moves the rise target the right way', () => {
+  assert.equal(advise(bake(8, { proofing: 'under' })).changes.riseTarget, 65);
+  assert.equal(advise(bake(8, { proofing: 'over' })).changes.riseTarget, 45);
+});
+
+const usedBlank = r => ({ flours: toWeights(r).flours.map(f => ({ type: f.type, protein: f.protein, weight: null })), mixins: [], weights: blankWeights() });
+
+test('a bake with no amounts entered is the plan', () => {
+  const recipe = defaultRecipe();
+  assert.equal(asMade({ recipe }), recipe);
+  assert.equal(asMade({ recipe, used: usedBlank(recipe) }), recipe);
+});
+
+test('amounts entered on a bake change only what they should', () => {
+  const recipe = defaultRecipe(), used = usedBlank(recipe), plan = calculate(recipe);
+  used.weights.water = plan.water + 20;
+  const m = asMade({ recipe, used });
+  near(m.hydration, (75 / 100 * plan.totalFlour + 20) / plan.totalFlour * 100); near(m.salt, 2, 0.02); near(m.levain.pct, 20, 0.02); assert.equal(m.levain.ratio, 2);
+  near(factorValues({ recipe, used, times: {} })[0].value, m.hydration);
+  used.weights.seed = 50; used.weights.feedFlour = 50; used.weights.feedWater = 50;
+  assert.equal(asMade({ recipe, used }).levain.ratio, 1);
+  used.weights.water = -5;
+  assert.ok(calculate(madeRecipe({ recipe, used })).errors.length); assert.equal(asMade({ recipe, used }), recipe);
+});
+
+test('the actual room temperature moves the timeline, and amounts feed calibration', () => {
+  const recipe = defaultRecipe(), b = { recipe, date: '2026-01-02', planStart: '2026-01-02T08:00:00Z', times: {}, actual: {} };
+  const end = x => bakeTimeline(x, undefined, 0).steps.find(s => s.key === 'shape').time;
+  assert.ok(end({ ...b, actual: { roomTempF: 66 } }) > end(b));
+  assert.equal(end({ ...b, actual: { roomTempF: 7 } }), end(b));
+  const logged = { ...b, times: { mixed: '2026-01-02T08:00:00Z', bulkEnd: '2026-01-02T15:00:00Z' }, actual: { doughTempF: 74, risePct: 55 } }, used = usedBlank(recipe);
+  used.weights.levain = calculate(recipe).levain.weight * 2;
+  assert.ok(calibrate([{ ...logged, used }]).bulk > calibrate([logged]).bulk);
+});
+
+test('a recipe takes on chosen changes in either form', () => {
+  const r = defaultRecipe(), ch = [{ key: 'hydration', to: 78 }, { key: 'levainPct', to: 15 }, { key: 'riseTarget', to: 60 }];
+  const p = applyChanges({ ...r, goals: { levainH: 5, bulkH: 6 } }, ch);
+  assert.deepEqual([p.hydration, p.levain.pct, p.riseTarget, p.goals, p.mode], [78, 15, 60, null, 'percent']); assert.equal(r.levain.pct, 20);
+  const src = toWeights(r); Object.assign(src.weights, { seed: 30, feedFlour: 60, feedWater: 60 });
+  const w = applyChanges(src, ch), d = fromWeights(w);
+  near(d.hydration, 78, 0.05); near(d.levain.pct, 15, 0.05); near(d.levain.ratio, 2, 0.01); near(d.loafWeight, 900, 0.3); assert.equal(w.mode, 'weights');
+  assert.deepEqual(recipeChanges(src, w).map(c => c.key), ['hydration', 'levainPct', 'riseTarget']);
+  const f = applyChanges(r, [{ key: 'flours', to: [{ type: 'bread', protein: 12.7, pct: 66.7 }, { type: 'ww', protein: 14, pct: 16.7 }, { type: 'rye', protein: 9, pct: 16.7 }] }]);
+  assert.equal(calculate(f).errors.length, 0);
+});
+
+test('comparing a recipe with itself finds nothing, in either form', () => {
+  const r = defaultRecipe();
+  assert.deepEqual(recipeChanges(r, r, true), []); assert.deepEqual(recipeChanges(r, toWeights(r)), []);
+});

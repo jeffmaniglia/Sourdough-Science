@@ -1,0 +1,1074 @@
+import {
+  FLOURS, RATINGS, calculate, calibrate, defaultRecipe, targetRise, score, advise, factorValues,
+  bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F,
+  plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges,
+} from './calc.js';
+
+import { BRANDS } from './brands.js';
+import { scheduleError } from './calendar.js';
+
+const main = document.getElementById('main');
+const state = { recipes: [], bakes: [], starters: [], flours: [], settings: {}, backup: null, user: null, users: null };
+const uid = () => crypto.randomUUID?.() ?? '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (+c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> +c / 4).toString(16)); // plain http on a LAN has no randomUUID
+const clone = x => JSON.parse(JSON.stringify(x));
+
+// --- DOM and formatting -----------------------------------------------------
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props ?? {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k in el && k !== 'list') el[k] = v;
+    else el.setAttribute(k, v);
+  }
+  el.append(...kids.flat(Infinity).filter(k => k != null && k !== false));
+  return el;
+}
+const celsius = () => state.settings.unit === 'C';
+const deg = () => celsius() ? '°C' : '°F';
+const temp = f => f == null ? '–' : `${Math.round(celsius() ? toC(f) : f)}${deg()}`;
+const num = (v, d = 1) => v == null ? '–' : String(+v.toFixed(d));
+const grams = g => `${g < 20 ? num(g) : Math.round(g)} g`;
+const dur = hrs => { if (hrs == null) return '–'; const m = Math.round(hrs * 60); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`; };
+const rough = hrs => num(Math.round(hrs * 2) / 2);
+const range = b => `${rough(b.low)}–${rough(b.high)} h`;
+const localInput = d => { const x = new Date(d); return new Date(x - x.getTimezoneOffset() * 6e4).toISOString().slice(0, 16); };
+const clock = d => new Date(d).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+const day = s => new Date(s + 'T12:00').toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
+// Altitude and oven type belong to the kitchen, so they live in settings and are stamped onto each bake.
+const kitchen = r => ({ ...r, altitudeFt: state.settings.altitudeFt ?? 0, convection: Boolean(state.settings.convection) });
+// Bakes logged before altitude existed were made here too; without this, altitude would be counted twice.
+// With a starter chosen, its own bakes set the pace; until it has some, all bakes do.
+function learn(bakes, starterId) {
+  const from = list => calibrate(list.map(b => b.recipe.altitudeFt == null ? { ...b, recipe: kitchen(b.recipe) } : b));
+  const all = from(bakes);
+  if (!starterId) return all;
+  const own = from(bakes.filter(b => b.recipe.starterId === starterId));
+  return { ...(own.bulkN ? { bulk: own.bulk, bulkN: own.bulkN } : { bulk: all.bulk, bulkN: all.bulkN }), ...(own.levainN ? { levain: own.levain, levainN: own.levainN } : { levain: all.levain, levainN: all.levainN }) };
+}
+const cal = r => learn(state.bakes, r?.starterId);
+const ovenTemp = f => celsius() ? `${Math.round(toC(f) / 5) * 5}°C` : `${Math.round(f / 5) * 5}°F`;
+const height = ft => celsius() ? `${Math.round(ft * 0.3048).toLocaleString()} m` : `${Math.round(ft).toLocaleString()} ft`;
+const scoreText = b => { const s = score(b); return s ? `${num(s)} / 5` : 'Not rated'; };
+
+let statusTimer;
+function say(msg, sticky) {
+  const el = document.getElementById('status'); el.textContent = msg;
+  clearTimeout(statusTimer); if (!sticky) statusTimer = setTimeout(() => { el.textContent = ''; }, 3500);
+}
+async function api(method, path, body, raw) {
+  let res;
+  try { res = await fetch('api/' + path, { method, body: raw ? body : body && JSON.stringify(body) }); }
+  catch { throw new Error('Can’t reach the server. Check that the app is still running.'); }
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && state.user) { state.user = null; visit++; refreshBake = refreshMenus = () => {}; signInView(); }
+  if (!res.ok) throw new Error(data.error || 'The server could not complete that.');
+  return data;
+}
+const attempt = fn => async e => { try { await fn(e); } catch (err) { say(err.message, true); } };
+let settingsTimer;
+function saveSettings() {
+  clearTimeout(settingsTimer);
+  settingsTimer = setTimeout(attempt(sendSettings), 500);
+}
+const sendSettings = () => { settingsTimer = null; return api('PUT', 'settings', { altitudeFt: state.settings.altitudeFt ?? null, convection: Boolean(state.settings.convection) }); };
+async function flushSettings() { if (settingsTimer) { clearTimeout(settingsTimer); await sendSettings(); } }
+async function load() {
+  const data = await api('GET', 'state');
+  if (state.user && state.user.id !== data.user.id) { location.reload(); return new Promise(() => {}); } // someone else signed in from another tab
+  if (!state.user) openSavedDraft(data.user.id);
+  Object.assign(state, data);
+  document.querySelector('nav').hidden = false;
+  // A server from before this check doesn't send it, which also means it needs restarting.
+  document.getElementById('restart').hidden = data.restart === false;
+}
+const upsert = (list, item) => { const i = list.findIndex(x => x.id === item.id); if (i < 0) list.push(item); else list[i] = item; };
+
+// --- Form fields ------------------------------------------------------------
+function field(label, obj, key, { unit, hint, onchange, type = 'number', ...props } = {}) {
+  const isTemp = unit === 'temp', v = obj[key];
+  const shown = v == null ? '' : isTemp ? num(celsius() ? toC(v) : v) : v;
+  const input = h(type === 'textarea' ? 'textarea' : 'input', {
+    ...(type === 'textarea' ? {} : { type }), ...(type === 'number' ? { step: 'any', inputMode: 'decimal' } : {}), ...props, value: shown,
+    oninput: () => {
+      let x = input.value;
+      if (type === 'number') { x = x === '' ? null : Number(x); if (isTemp && x != null && celsius()) x = toF(x); }
+      obj[key] = x; onchange?.(x);
+    },
+  });
+  return h('label', null, label, unit && h('span', { className: 'unit' }, ` (${isTemp ? deg() : unit})`), input, hint && h('small', null, hint));
+}
+function select(label, obj, key, options, onchange, hint) {
+  const el = h('select', { onchange: () => { obj[key] = el.value; onchange?.(el.value); } }, Object.entries(options).map(([v, t]) => h('option', { value: v }, t)));
+  el.value = obj[key];
+  return h('label', null, label, el, hint && h('small', null, hint));
+}
+function choices(label, obj, key, options, onchange) {
+  const name = uid();
+  return h('fieldset', null, h('legend', null, label), h('div', { className: 'choices' }, options.map(([v, t]) =>
+    h('label', null, h('input', { type: 'radio', name, checked: obj[key] === v, onchange: () => { obj[key] = v; onchange?.(); } }), h('span', null, t)))));
+}
+const FRIDGE = { room: 'No fridge, same-day bake', cold: 'Final proof in the fridge', bulk: 'Bulk in the fridge' };
+const flourNames = Object.fromEntries(Object.entries(FLOURS).map(([k, f]) => [k, f.name]));
+const fullName = f => [f.brand, f.name].filter(Boolean).join(' ');
+/** Built-in and saved flours together, as [brand, flours] pairs; brands you've added to come first. */
+function flourBrands() {
+  const groups = new Map();
+  const add = f => { const k = f.brand.trim().toLowerCase(); if (!groups.has(k)) groups.set(k, { title: f.brand.trim() || 'No brand', flours: [] }); groups.get(k).flours.push(f); };
+  BRANDS.forEach(add); state.flours.forEach(f => add({ ...f, mine: true }));
+  const own = g => g.flours.some(f => f.mine) ? 0 : 1;
+  return [...groups.values()].sort((a, b) => own(a) - own(b) || a.title.localeCompare(b.title)).map(g => [g.title, g.flours.sort((a, b) => a.name.localeCompare(b.name))]);
+}
+const flourName = f => f.name || FLOURS[f.type].name;
+/** Finds a flour by key: a generic type, a brand id or a saved flour's id. */
+function findFlour(key) {
+  if (FLOURS[key]) return { type: key, protein: FLOURS[key].protein };
+  const b = state.flours.find(f => f.id === key) ?? BRANDS.find(f => f.id === key);
+  return b && { type: b.type, protein: b.protein, name: fullName(b), brand: key };
+}
+/** Flour menu: generic, then by brand. A flour that has since been deleted stays listed for the recipe using it. */
+function flourSelect(label, { key, name }, onpick) {
+  const opt = (value, text) => h('option', { value }, text), group = (title, items) => items.length > 0 && h('optgroup', { label: title }, items);
+  const el = h('select', { onchange: () => { const f = findFlour(el.value); if (f) onpick(f); } },
+    !findFlour(key) && opt(key, name || 'Deleted flour'),
+    group('Any brand', Object.entries(flourNames).map(([k, t]) => opt(k, t))),
+    flourBrands().map(([title, flours]) => group(title, flours.map(f => opt(f.id, `${fullName(f)} (${f.range ? '~' : ''}${num(f.protein)}%)`)))));
+  el.value = key;
+  return h('label', null, label, el);
+}
+function proteinSource(f) {
+  const b = BRANDS.find(x => x.id === f.brand);
+  if (!b || f.protein !== b.protein) return null;
+  if (b.basis === 'miller') return b.range ? `The miller gives ${b.range.join('–')}%, so this is the middle.` : null;
+  return `${b.range ? `Reported as ${b.range.join('–')}%` : 'Reported by reviewers or retailers'}, not confirmed by the miller. Check your bag.`;
+}
+
+// --- Calculator -------------------------------------------------------------
+let draft = defaultRecipe(), draftKey = null;
+/** The recipe being worked on is remembered per person, as people may share a browser. */
+function openSavedDraft(userId) {
+  draftKey = `sourdough-draft-${userId}`;
+  try {
+    const old = localStorage.getItem('sourdough-draft'); // from before accounts
+    if (old) { if (!localStorage.getItem(draftKey)) localStorage.setItem(draftKey, old); localStorage.removeItem('sourdough-draft'); }
+    const d = JSON.parse(localStorage.getItem(draftKey));
+    if (d?.levain && d.flours && d.advanced && d.mixins) draft = d;
+  } catch { /* start fresh */ }
+}
+let startAt = null, startFrom = null; // schedule start: time, and 'feed' or 'mix'
+const keepDraft = () => { try { localStorage.setItem(draftKey, JSON.stringify(draft)); } catch { /* private mode */ } };
+const blankDraft = mode => mode === 'weights'
+  ? { ...defaultRecipe(), mode, weights: blankWeights(), flours: defaultRecipe().flours.map(f => ({ ...f, weight: null })) } : defaultRecipe();
+function setMode(mode) {
+  startAt = startFrom = null;
+  if (mode === 'weights') {
+    // An untouched recipe has nothing worth converting, so start blank rather than with example weights.
+    const untouched = JSON.stringify({ ...draft, mode: 'percent' }) === JSON.stringify(defaultRecipe());
+    draft = untouched ? blankDraft(mode) : toWeights({ ...draft, mode: 'percent', goals: null });
+  } else {
+    const r2 = o => (k => { o[k] = +o[k].toFixed(2); });
+    ['hydration', 'salt', 'loafWeight'].forEach(r2(draft)); ['pct', 'hydration', 'ratio'].forEach(r2(draft.levain));
+    for (const x of [...draft.flours, ...draft.mixins]) if (x.pct != null) r2(x)('pct');
+    draft.mode = mode;
+  }
+  keepDraft(); render();
+}
+function openDraft({ history, ...r }) { startAt = startFrom = null; draft = clone(r); keepDraft(); if (location.hash === '#/' || !location.hash) render(); else location.hash = '#/'; }
+
+const changeValue = (c, v) => v == null ? '–' : c.unit === 'temp' ? temp(v) : c.unit === 'proof' ? FRIDGE[v]
+  : c.unit === 'parts' ? v.map(x => `${num(x.pct)}% ${x.type ? flourName(x) : x.name || 'mix-in'}`).join(', ') || 'none' : num(v, 2) + c.unit;
+const changeText = c => `${c.label}: ${changeValue(c, c.from)} → ${changeValue(c, c.to)}`;
+
+/** Saves a recipe and adds what changed to its history. Reads the saved copy first, as another device may have changed it. */
+async function saveRecipe(next, { bake, check } = {}) {
+  state.recipes = (await api('GET', 'state')).recipes;
+  const old = state.recipes.find(x => x.id === next.id), { history, ...rest } = clone(next);
+  if (check && old && old.updated !== next.updated && !confirm('This recipe has changed since you opened it. Replace it with this version?')) return null;
+  const changes = old ? recipeChanges(old, next, true) : [], now = new Date().toISOString();
+  const copy = { ...rest, updated: now, history: [...(old?.history ?? []), ...(changes.length ? [{ date: now, ...(bake && { bakeId: bake.id, bakeName: bakeName(bake), bakeDate: bake.date }), changes }] : [])] };
+  await api('PUT', `recipes/${copy.id}`, copy); upsert(state.recipes, copy);
+  return copy;
+}
+function recipeHistory(r) {
+  const list = [...(state.recipes.find(x => x.id === r.id)?.history ?? [])].reverse();
+  return list.length > 0 && h('details', null, h('summary', null, `How this recipe has changed (${list.length})`),
+    h('ul', { className: 'notes' }, list.map(e => h('li', null, h('strong', null, new Date(e.date).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })),
+      e.bakeId && [', from ', state.bakes.some(b => b.id === e.bakeId) ? h('a', { href: `#/bakes/${e.bakeId}` }, e.bakeName) : e.bakeName],
+      e.changes.map(c => h('div', null, changeText(c)))))));
+}
+
+/** Goals to start from: what the current amounts already give, to the nearest half hour. */
+function currentTimes(r) {
+  const c = calculate(kitchen(r), cal(r)), half = x => Math.round(x * 2) / 2;
+  return c.errors.length ? { levainH: null, bulkH: null } : { levainH: half(c.peak.hours), bulkH: half(c.bulk.hours) };
+}
+function goalText(r, { missed, altTempF, altPct }) {
+  const c = calculate(kitchen(r), cal(r));
+  if (c.errors.length) return [];
+  const L = c.levain, out = [h('p', null), h('p', null, h('strong', null, `Use ${num(r.levain.pct)}% levain, fed 1 : ${num(L.feedFlour / L.seed)} : ${num(L.feedWater / L.seed)}`), ' (starter : flour : water).')];
+  for (const m of missed) {
+    out.push(h('p', { className: 'warn' }, `${m.key === 'ratio' ? 'The levain can peak' : r.proof === 'bulk' ? 'Bulk before the fridge can take' : 'Bulk can take'} from ${dur(m.shortest)} to ${dur(m.longest)} at ${temp(c.tempF)}, so this uses the closest amount. Try somewhere ${m.short ? 'warmer' : 'cooler'} to get nearer your goal.`));
+  }
+  if (altTempF != null) out.push(h('p', { className: 'muted' }, `That’s ${r.levain.pct > altPct ? 'more' : 'less'} levain than the usual 5–20%. To meet your bulk goal with ${altPct}%, ferment at about ${temp(altTempF)} instead.`));
+  else if (r.goals.bulkH > 0 && r.levain.pct > 20) out.push(h('p', { className: 'warn' }, `That’s well above the usual 5–20% levain, so expect a more sour, weaker dough and a rougher estimate. Even at ${temp(80)}, 20% levain wouldn’t be this quick, so a longer bulk is the safer plan.`));
+  else if (r.goals.bulkH > 0 && r.levain.pct < 5) out.push(h('p', { className: 'warn' }, `That’s very little levain, so the time is a rougher estimate. For a long bulk, using the fridge is more dependable.`));
+  return out;
+}
+
+function calculatorView() {
+  const r = draft, results = h('div'), schedule = h('div', { className: 'schedule' }), weighed = r.mode === 'weights';
+  const goalNote = h('div');
+  const update = () => {
+    if (!weighed && r.goals) {
+      const solved = solveLevain(kitchen(r), cal(r));
+      Object.assign(r.levain, solved.levain);
+      goalNote.replaceChildren(...goalText(r, solved));
+    }
+    if (weighed) {
+      const d = fromWeights(r);
+      // Write percentages onto the existing rows, which the form fields are bound to.
+      if (d) { r.flours.forEach((f, i) => { f.pct = d.flours[i].pct; }); r.mixins.forEach((m, i) => { m.pct = d.mixins[i].pct; }); Object.assign(r.levain, d.levain); Object.assign(r, { hydration: d.hydration, salt: d.salt, weightMode: 'dough', loafWeight: d.loafWeight }); }
+      setTotal();
+    }
+    keepDraft(); results.replaceChildren(...resultPanels(r)); schedule.replaceChildren(...schedulePanel(r)); };
+  const setTotal = () => { total.textContent = weighed ? `Total ${num(r.flours.reduce((a, f) => a + (f.weight || 0), 0))} g` : `Total ${num(r.flours.reduce((a, f) => a + (f.pct || 0), 0))}%`; };
+  const total = h('span', { className: 'muted' });
+  const flourRows = h('div'), mixRows = h('div');
+
+  const drawFlours = () => {
+    flourRows.replaceChildren(...r.flours.map((f, i) => h('div', { className: 'line' },
+      flourSelect('Flour', { key: f.brand ?? f.type, name: f.name }, picked => { delete f.name; delete f.brand; Object.assign(f, picked); drawFlours(); update(); }),
+      weighed ? field('Weight', f, 'weight', { unit: 'g', min: 0, onchange: update }) : field('Share', f, 'pct', { unit: '%', min: 0, onchange: () => { setTotal(); update(); } }),
+      field('Protein', f, 'protein', { unit: '%', min: 0, onchange: update }),
+      h('button', { type: 'button', 'aria-label': `Remove ${flourName(f)}`, disabled: r.flours.length === 1, onclick: () => { r.flours.splice(i, 1); drawFlours(); update(); } }, '×'),
+      proteinSource(f) && h('small', null, proteinSource(f)),
+      f.type === 'other' && !f.brand && h('input', { 'aria-label': 'Flour name', placeholder: 'Flour name', value: f.name ?? '', oninput: e => { f.name = e.target.value; update(); } }))));
+    setTotal();
+  };
+  const drawMix = () => mixRows.replaceChildren(...r.mixins.map((m, i) => h('div', { className: 'line mix' },
+    field('Mix-in', m, 'name', { type: 'text', onchange: update }),
+    weighed ? field('Weight', m, 'weight', { unit: 'g', min: 0, onchange: update }) : field('Amount', m, 'pct', { unit: '%', min: 0, onchange: update }),
+    h('button', { type: 'button', 'aria-label': 'Remove mix-in', onclick: () => { r.mixins.splice(i, 1); drawMix(); update(); } }, '×'))));
+  drawFlours(); drawMix();
+
+  const levainFlour = h('div');
+  const drawLevainFlour = () => levainFlour.replaceChildren(flourSelect('Levain flour', { key: r.levain.flourBrand ?? r.levain.flour, name: r.levain.flourName }, f => {
+    Object.assign(r.levain, { flour: f.type, flourBrand: f.brand ?? null, flourName: f.name ?? null, flourProtein: f.brand ? f.protein : null }); update();
+  }));
+  drawLevainFlour();
+  refreshMenus = () => { drawFlours(); drawLevainFlour(); };
+
+  const save = attempt(async () => {
+    if (!r.name.trim()) { say('Give the recipe a name first.'); nameField.querySelector('input').focus(); return; }
+    const errs = calculate(kitchen(r)).errors; if (errs.length) return say(errs[0]);
+    const copy = await saveRecipe({ ...r, id: r.id ?? uid() }, { check: true }); if (!copy) return;
+    r.id = copy.id; r.updated = copy.updated; keepDraft(); if (stale) stale.remove(); past.replaceChildren(...[recipeHistory(r)].filter(Boolean)); say('Recipe saved.');
+  });
+  const startBake = attempt(async () => {
+    const c = calculate(kitchen(r), cal(r)); if (c.errors.length) return say(c.errors[0]);
+    // A dough that is already mixed: carry its start time into the log.
+    const mixed = weighed && startFrom !== 'feed' && startAt && new Date(startAt) <= new Date() ? new Date(startAt) : null;
+    const b = {
+      id: uid(), date: localInput(mixed ?? Date.now()).slice(0, 10), recipe: kitchen(clone(r)),
+      predicted: { peakH: c.peak.hours, bulkH: c.bulk.hours, rise: c.rise, fridgeRise: c.fridgeRise, cal: cal(r) },
+      starter: clone(state.starters.find(s => s.id === r.starterId) ?? null),
+      planStart: new Date(feedTime(c, startFrom ?? (weighed ? 'mix' : 'feed'))).toISOString(),
+      times: mixed ? { mixed: mixed.toISOString() } : {}, actual: {}, ratings: {}, proofing: null, worked: '', didnt: '', next: '',
+    };
+    await api('PUT', `bakes/${b.id}`, b); state.bakes.push({ ...b, photos: [] }); location.hash = `#/bakes/${b.id}`;
+  });
+  const nameField = field('Recipe name', r, 'name', { type: 'text', placeholder: 'e.g. Weekday country loaf', onchange: keepDraft });
+  const lossField = field('Baking loss', r, 'bakeLoss', { unit: '%', onchange: update, hint: 'Water lost in the oven' });
+  const fridgeField = field('Hours in the fridge', r, 'fridgeHours', { unit: 'h', min: 0, onchange: update, hint: 'Suggested 8–24' });
+  const drawFridge = () => { fridgeField.hidden = r.proof === 'room'; fridgeField.querySelector('input').placeholder = r.proof === 'bulk' ? '12' : '14'; };
+  drawFridge();
+  lossField.hidden = r.weightMode !== 'baked';
+
+  r.saltAt ??= 'autolyse'; r.knead ??= 'hand'; r.oven ??= { tempF: null, vessel: 'covered' };
+  const alt = state.settings.altitudeFt, place = { alt: alt == null ? null : celsius() ? Math.round(alt * 0.3048) : alt, oven: state.settings.convection ? 'fan' : 'still' };
+  const starterPick = { id: state.starters.some(s => s.id === r.starterId) ? r.starterId : '' };
+  const plan = { by: r.goals ? 'times' : 'amounts' };
+  const mode = { v: r.mode ?? 'percent' }, w = r.weights;
+  const now = state.recipes.find(x => x.id === r.id), past = h('div', null, recipeHistory(r));
+  const stale = now && now.updated !== r.updated && h('p', { className: 'warn' }, 'This recipe has been updated since you opened it here. ', h('button', { type: 'button', onclick: () => openDraft(now) }, 'Load the latest'));
+  const form = h('form', { onsubmit: e => e.preventDefault() }, stale,
+    h('section', { className: 'panel' }, nameField, h('p', null), field('Recipe notes', r, 'notes', { type: 'textarea', onchange: keepDraft }),
+      h('p', null), h('small', null, 'A recipe is your ideal. Record what you really used on each bake’s page, then update the recipe from there as you learn.'), past),
+    h('section', { className: 'panel' }, choices('Enter the dough as', mode, 'v', [['percent', 'Percentages'], ['weights', 'Weights']], () => setMode(mode.v)),
+      h('small', null, weighed ? 'For a dough you’ve already started, or to record a past bake. The percentages are worked out for you.' : 'For planning a dough from a target weight. Switch to weights if you’ve already mixed it.')),
+    h('section', { className: 'panel' }, h('h2', null, 'What you’re making'),
+      h('div', { className: 'fields' },
+        field('Loaves', r, 'loaves', { min: 1, onchange: update }),
+        !weighed && [field('Weight of each', r, 'loafWeight', { unit: 'g', min: 0, onchange: update }),
+          select('Weight is for', r, 'weightMode', { dough: 'Raw dough', baked: 'Baked loaf' }, v => { lossField.hidden = v !== 'baked'; update(); }), lossField],
+        field('Room temperature', r, 'roomTempF', { unit: 'temp', onchange: update }),
+        field('Proofer temperature', r, 'fermentTempF', { unit: 'temp', onchange: update, placeholder: 'Same as room', hint: 'Only if you ferment somewhere warmer or cooler' }),
+        select('Fridge', r, 'proof', FRIDGE, () => { drawFridge(); update(); }), fridgeField)),
+    h('section', { className: 'panel' }, h('h2', null, weighed ? 'Dough' : 'Formula'),
+      h('div', { className: 'fields' }, weighed ? [
+        field('Water', w, 'water', { unit: 'g', min: 0, onchange: update, hint: 'Not counting the levain' }),
+        field('Levain', w, 'levain', { unit: 'g', min: 0, onchange: update, hint: 'Amount added to the dough' }),
+        field('Salt', w, 'salt', { unit: 'g', min: 0, onchange: update })] : [
+        field('Hydration', r, 'hydration', { unit: '%', min: 0, onchange: update, hint: 'Includes the levain. Suggested 65–85.' }),
+        field('Salt', r, 'salt', { unit: '%', min: 0, onchange: update, hint: 'Of all flour. Suggested 1.8–2.2.' })]),
+      h('p', null), h('div', { className: 'fields wide' },
+        select('Add the salt', r, 'saltAt', { autolyse: 'In the autolyse', mix: 'With the levain, using 5% of the water' }, update),
+        select('Knead', r, 'knead', KNEAD, update)),
+      h('h3', null, 'Flour'), flourRows,
+      h('div', { className: 'row' },
+        h('button', { type: 'button', onclick: () => { r.flours.push({ type: 'ww', pct: 0, weight: null, protein: FLOURS.ww.protein }); drawFlours(); update(); } }, 'Add flour'),
+        !weighed && h('button', { type: 'button', onclick: () => { const rest = r.flours.slice(1).reduce((a, f) => a + (f.pct || 0), 0); r.flours[0].pct = +Math.max(0, 100 - rest).toFixed(2); drawFlours(); update(); } }, 'Fill first to 100%'), total),
+      h('p', { className: 'flour-link' }, h('a', { href: '#/flours' }, 'Add or edit flours')),
+      h('details', { open: r.mixins.length > 0 }, h('summary', null, 'Seeds, nuts and other mix-ins'), mixRows,
+        h('button', { type: 'button', onclick: () => { r.mixins.push({ name: '', pct: weighed ? 0 : 10, weight: null }); drawMix(); update(); } }, 'Add mix-in'))),
+    h('section', { className: 'panel' }, h('h2', null, weighed ? 'How you built the levain' : 'Levain'),
+      !weighed && choices('Plan it by', plan, 'by', [['amounts', 'Amounts'], ['times', 'Goal times']], () => { r.goals = plan.by === 'times' ? currentTimes(r) : null; keepDraft(); render(); }),
+      state.starters.length > 0 && h('div', { className: 'fields wide' }, select('Your starter', starterPick, 'id', { '': 'Not chosen', ...Object.fromEntries(state.starters.map(s => [s.id, s.name])) }, v => { r.starterId = v || null; update(); }, 'Timing learns from this starter’s own bakes')),
+      h('div', { className: 'fields' }, weighed ? [
+        field('Starter', w, 'seed', { unit: 'g', min: 0, onchange: update, hint: 'Leave blank if you don’t know' }),
+        field('Flour fed', w, 'feedFlour', { unit: 'g', min: 0, onchange: update }),
+        field('Water fed', w, 'feedWater', { unit: 'g', min: 0, onchange: update })] : r.goals ? [
+        field('Levain peaks in', r.goals, 'levainH', { unit: 'h', min: 0, onchange: update, placeholder: 'No goal', hint: 'Sets the feeding ratio' }),
+        field('Bulk ferment for', r.goals, 'bulkH', { unit: 'h', min: 0, onchange: update, placeholder: 'No goal', hint: 'Sets the levain amount. Leave out any fridge time.' }),
+        field('Levain hydration', r.levain, 'hydration', { unit: '%', min: 0, onchange: update, hint: 'Suggested 50–125' })] : [
+        field('Amount', r.levain, 'pct', { unit: '%', min: 0, onchange: update, hint: 'Of the flour you add to the dough. Suggested 5–20.' }),
+        field('Levain hydration', r.levain, 'hydration', { unit: '%', min: 0, onchange: update, hint: 'Suggested 50–125' }),
+        field('Flour per part starter', r.levain, 'ratio', { min: 0, onchange: update, hint: 'Suggested 1–10. 0.5 is half as much flour as starter. Higher peaks later.' })],
+        levainFlour), goalNote),
+    h('section', { className: 'panel' }, h('h2', null, 'Kitchen and oven'),
+      h('div', { className: 'fields' },
+        field('Altitude', place, 'alt', { unit: celsius() ? 'm' : 'ft', placeholder: '0', hint: 'Saved for all recipes', onchange: v => { state.settings.altitudeFt = v == null ? null : celsius() ? v / 0.3048 : v; saveSettings(); update(); } }),
+        select('Oven', place, 'oven', { still: 'Conventional', fan: 'Convection (fan)' }, v => { state.settings.convection = v === 'fan'; saveSettings(); update(); }, 'Saved for all recipes'),
+        select('Baked', r.oven, 'vessel', { covered: 'In a covered pot', open: 'On a stone with steam' }, update),
+        field('Sea-level oven temperature', r.oven, 'tempF', { unit: 'temp', onchange: update, placeholder: ovenTemp(DEFAULT_OVEN_F).replace(/\D+$/, ''), hint: 'For a conventional oven. Adjusted for you.' }))),
+    h('details', { className: 'panel' }, h('summary', null, 'Advanced'),
+      h('p', { className: 'muted' }, 'Set a target dough temperature to get the water temperature to use.'),
+      h('div', { className: 'fields' },
+        field('Target dough temp', r.advanced, 'targetDoughTempF', { unit: 'temp', onchange: update, placeholder: 'Not set' }),
+        field('Flour temp', r.advanced, 'flourTempF', { unit: 'temp', onchange: update, placeholder: 'Same as room' }),
+        field('Levain temp', r.advanced, 'levainTempF', { unit: 'temp', onchange: update, placeholder: 'Same as proofer' }),
+        // a temperature difference, so it is converted without the 32° offset
+        (() => { const o = { v: celsius() ? +((r.advanced.frictionF || 0) / 1.8).toFixed(2) : r.advanced.frictionF || 0 }; return field('Mixer friction', o, 'v', { unit: deg(), hint: '0 when mixing by hand', onchange: v => { r.advanced.frictionF = (v || 0) * (celsius() ? 1.8 : 1); update(); } }); })(),
+        field('Rise target', r, 'riseTarget', { unit: '%', onchange: update, placeholder: 'Automatic', hint: 'Overrides the temperature-based target' }))));
+
+  update();
+  return [
+    h('div', { className: 'top' },
+      h('div', null, h('h1', null, r.name || 'New recipe'), h('p', { className: 'muted' }, weighed ? 'Enter what you weighed. Percentages and timing update as you type.' : 'Enter your dough and room temperature. Weights and timing update as you type.')),
+      h('div', { className: 'row' },
+        h('button', { onclick: () => openDraft(blankDraft(r.mode)) }, 'New'),
+        r.id && h('button', { onclick: () => { const c = clone(r); delete c.id; c.name += ' (copy)'; openDraft(c); } }, 'Duplicate'),
+        h('button', { onclick: save }, 'Save recipe'), h('button', { className: 'primary', onclick: startBake }, weighed ? 'Log this bake' : 'Start a bake'))),
+    h('div', { className: 'calc' }, schedule, h('div', { className: 'split' }, form, results)),
+  ];
+}
+
+const inside = k => `${temp(k.internalF[0]).replace(/°.$/, '')}–${temp(k.internalF[1])}`;
+function bakeText(k) {
+  const rest = `${Math.max(1, k.low - k.firstStage)}–${k.high - k.firstStage} min`, done = `Done when deep brown and ${inside(k)} inside.`;
+  if (k.vessel === 'covered') return `Preheat the pot at ${ovenTemp(k.ovenF)}${k.convection ? ' with the fan on' : ''}. Bake ${k.firstStage} min covered, then ${rest} uncovered. ${done}`;
+  return k.convection ? `Preheat to ${ovenTemp(k.stillF)}. Bake ${k.firstStage} min with steam and the fan off, then ${rest} with the fan on at ${ovenTemp(k.ovenF)}. ${done}`
+    : `Preheat to ${ovenTemp(k.ovenF)}. Bake ${k.firstStage} min with steam, then ${rest} without. ${done}`;
+}
+function bakePanel(c) {
+  const k = c.bake, open = k.vessel !== 'covered', notes = [];
+  if (k.altitudeFt >= 1000) {
+    notes.push(`At ${height(k.altitudeFt)} water boils at ${temp(k.boilF)}, so the middle of the loaf can’t get much hotter than that. Don’t wait for the sea-level 205–210°F (96–99°C).`);
+    if (k.extraF) notes.push(`The oven is set ${celsius() ? Math.round(k.extraF / 1.8) : k.extraF}${deg()} hotter, so the crust sets before the dough expands too far.`);
+    notes.push('Thinner air also lets dough rise faster, and the bulk time allows for that. Flour is often drier up high, so you may want a little more water.');
+  }
+  if (k.convection) notes.push(open ? 'Keep the fan off while there’s steam. Moving air carries it away and sets the crust too soon.' : 'The fan setting is 25°F (14°C) lower than a conventional oven. Inside a covered pot the fan makes little difference until the lid comes off.');
+  return h('section', { className: 'panel' }, h('h2', null, 'Baking'),
+    h('div', { className: 'predict' },
+      h('div', null, h('span', null, open && k.convection ? 'Oven, fan off then on' : 'Set the oven to'), h('b', null, open && k.convection ? `${ovenTemp(k.stillF)}, ${ovenTemp(k.ovenF)}` : ovenTemp(k.ovenF))),
+      h('div', null, h('span', null, 'Bake for'), h('b', null, `${k.low}–${k.high} min`)),
+      h('div', null, h('span', null, open ? 'Steam for' : 'Lid off after'), h('b', null, `${k.firstStage} min`)),
+      h('div', null, h('span', null, 'Take out at'), h('b', null, `${inside(k)} inside`))),
+    notes.map(n => h('p', { className: 'muted' }, n)),
+    h('small', null, 'Bake time is an estimate for one loaf. Start checking 5 min early, and log what worked.'));
+}
+
+const KNEAD = { hand: 'By hand', mixer: 'In a stand mixer' };
+function kneadText(r) {
+  const wet = r.hydration >= 78, cover = 'Then cover it and leave it to bulk ferment.';
+  if (r.knead === 'mixer') return `Use the dough hook on low (speed 2 at most) for ${wet ? '6–9' : '4–6'} min, until the dough is smooth and ${wet ? 'starts to cling to the hook, even if it still sticks to the bottom of the bowl' : 'pulls away from the sides of the bowl'}. The mixer warms the dough, so check its temperature when you stop. ${cover}`;
+  return wet ? `This dough is too wet to knead on a dry counter. Slap and fold it, or scoop and stretch it in the bowl, for 5–10 min until it’s smooth and holds together. ${cover}`
+    : `Knead for 5–10 min, until it’s smooth and stretches without tearing easily. ${cover}`;
+}
+const stepText = (c, r) => ({
+  levain: r.levain.ratio === 0 ? ['Get your starter to its peak', `You need ${grams(c.levain.weight)}.`] : ['Feed the levain', `Mix ${grams(c.levain.seed)} starter, ${grams(c.levain.feedFlour)} flour and ${grams(c.levain.feedWater)} water. Keep at ${temp(c.tempF)}.`],
+  autolyse: ['Start the autolyse', r.saltAt === 'mix' ? `Mix the flour with ${grams(c.water - c.reserve)} water. Keep back ${grams(c.reserve)} water and the salt. Rest ${c.autolyseMin} min.`
+    : `Mix the flour, ${grams(c.water)} water and ${grams(c.salt)} salt. Rest ${c.autolyseMin} min.`],
+  mix: ['Mix the dough', c.autolyseMin ? `When the levain peaks, work ${grams(c.levain.weight)} of it into the dough${r.saltAt === 'mix' ? `, with ${grams(c.salt)} salt dissolved in the ${grams(c.reserve)} water you kept back` : ''}. Count bulk time from now.`
+    : `When the levain peaks, mix ${grams(c.levain.weight)} of it with the flour, ${grams(c.water)} water and ${grams(c.salt)} salt. Count bulk time from now.`],
+  knead: ['Knead the dough', kneadText(r)],
+  folds: ['Stretch and fold', 'Every 30 min, 3 or 4 sets. Then leave the dough alone.'],
+  fridge: ['Put the dough in the fridge', `At about ${c.fridgeRise}% rise. It keeps rising for about 4 h as it cools, to around ${c.rise}%. Leave it ${num(c.fridgeHours)} h.`],
+  shape: r.proof === 'bulk' ? ['Take out and pre-shape', `It should be near ${c.rise}% rise. If it’s well short, let it warm up and rise first. Rest 30 min, then shape.`] : ['End bulk and pre-shape', `Look for about ${c.rise}% rise. Trust the rise over the clock. Rest 30 min, then shape.`],
+  proof: r.proof === 'cold' ? ['Refrigerate', `${num(c.fridgeHours)} h at 39°F (4°C).`] : ['Final proof', `About ${dur(c.roomProof)} at ${temp(c.tempF)}. Ready when a floured fingertip leaves a slow-filling dent.`],
+  bake: ['Bake', bakeText(c.bake)],
+});
+
+function resultPanels(r) {
+  const k = cal(r), c = calculate(kitchen(r), k);
+  if (c.errors.length) return [h('section', { className: 'panel' }, h('h2', null, r.mode === 'weights' ? 'To see your dough' : 'Fix these to see your recipe'), [...new Set(c.errors)].map(e => h('p', { className: 'error' }, e)))];
+  const row = (name, g, base) => h('tr', null, h('td', null, name), h('td', { className: 'muted' }, base == null ? '' : `${num(base)}%`), h('td', { className: 'big' }, grams(g)));
+  const learned = [k.bulkN && `bulk time from ${k.bulkN} logged ${k.bulkN === 1 ? 'bake' : 'bakes'}`, k.levainN && `levain time from ${k.levainN}`].filter(Boolean);
+  return [
+    ...c.warnings.map(w => h('p', { className: 'warn' }, w)),
+    h('section', { className: 'panel' }, h('h2', null, `Dough: ${r.loaves} × ${grams(c.loafDough)}`),
+      h('table', null, h('thead', null, h('tr', null, h('th', null, 'Ingredient'), h('th', null, 'Of all flour'), h('th', null, 'Weigh'))),
+        h('tbody', null, c.flours.map(f => row(f.name, f.weight, f.weight / c.totalFlour * 100)), row('Water', c.water, c.water / c.totalFlour * 100),
+          row('Levain', c.levain.weight, c.levain.weight / c.totalFlour * 100), row('Salt', c.salt, r.salt), c.mixins.map(m => row(m.name || 'Mix-in', m.weight, m.pct)),
+          h('tr', { className: 'total' }, h('td', null, 'Total dough'), h('td'), h('td', { className: 'big' }, grams(c.doughWeight))))),
+      c.waterTempF != null && h('p', null, h('strong', null, `Use water at ${temp(c.waterTempF)}`), ` to reach ${temp(r.advanced.targetDoughTempF)} dough.`),
+      h('p', { className: 'muted' }, `With the levain counted: ${num(r.hydration)}% hydration, ${num(c.protein)}% protein, ${num(c.whole, 0)}% whole grain, ${num(c.prefermentedPct)}% of flour prefermented. This flour is comfortable at about ${c.comfortableHydration.join('–')}% hydration.`)),
+    h('section', { className: 'panel' }, h('h2', null, c.levain.recorded ? 'Levain you built' : 'Levain build'),
+      h('table', null, h('tbody', null, row('Ripe starter', c.levain.seed), row(c.levain.flourName, c.levain.feedFlour), row('Water', c.levain.feedWater),
+        h('tr', { className: 'total' }, h('td', null, 'Makes'), h('td'), h('td', { className: 'big' }, grams(c.levain.build))))),
+      h('small', null, c.levain.recorded ? `${num(c.levain.hydration, 0)}% hydration, ${num(r.levain.ratio, 2)} parts flour per part starter. Assumes your starter is kept at 100% hydration.`
+        : `${r.mode === 'weights' ? `You didn’t enter a levain build, so this assumes ${num(c.levain.hydration, 0)}% hydration and ${num(r.levain.ratio, 2)} parts flour per part starter. ` : ''}Includes 10% extra for what sticks to the jar. Assumes your starter is kept at 100% hydration.`)),
+    h('section', { className: 'panel' }, h('h2', null, `Timing at ${temp(c.tempF)}`),
+      h('div', { className: 'predict' },
+        h('div', null, h('span', null, 'Levain peaks in'), h('b', null, range(c.peak))),
+        h('div', null, h('span', null, 'Autolyse'), h('b', null, c.autolyseMin ? `${c.autolyseMin} min` : 'Skip')),
+        h('div', null, h('span', null, c.fridgeRise == null ? 'Bulk ferment' : 'Bulk before the fridge'), h('b', null, range(c.bulk))),
+        h('div', null, h('span', null, c.fridgeRise == null ? 'End bulk at' : 'Refrigerate at'), h('b', null, `${c.fridgeRise ?? c.rise}% rise`))),
+      h('p', { className: 'muted' }, learned.length ? `Adjusted to your starter: ${learned.join(', ')}.` : 'Based on published tests. Log your bakes and these times will adjust to your starter.')),
+    bakePanel(c),
+  ];
+}
+
+let openPop = null;
+addEventListener('pointerdown', e => { if (openPop && !openPop.panel.contains(e.target)) openPop.close(); });
+
+// --- Schedule timeline ------------------------------------------------------
+const SHORT = { peak: 'Levain peaks', levain: 'Feed levain', autolyse: 'Autolyse', mix: 'Mix dough', knead: 'Knead', folds: 'Stretch and fold', fridge: 'Into fridge', shape: 'Shape', proof: 'Final proof', bake: 'Bake' };
+const wait = hrs => hrs < 1 ? `${Math.round(hrs * 60)} min` : `${rough(hrs)} h`;
+
+const mixOffset = c => c.steps.find(s => s.key === 'mix').at;
+const feedTime = (c, from) => new Date(startAt ?? Date.now()).getTime() - (from === 'mix' ? mixOffset(c) * 36e5 : 0);
+const isCold = (key, r) => key === 'fridge' || (key === 'proof' && r.proof === 'cold');
+
+/** The timeline itself. head: elements above it; draw(steps) renders {key, time, title, info, cold, state, note, unset, edit}; edit(iso or null) saves a time. */
+function timelinePanel(head) {
+  const line = h('ol', { className: 'timeline' }), printed = h('ol', { className: 'steps' });
+  const pop = h('div', { className: 'pop', id: 'step-info', hidden: true });
+  const panel = h('section', { className: 'panel', 'aria-label': 'Schedule' });
+  let open = null, pinned = false, timer;
+
+  const close = () => { clearTimeout(timer); open?.setAttribute('aria-expanded', 'false'); open?.removeAttribute('aria-describedby'); open = null; pinned = false; pop.hidden = true; openPop = null; };
+  const show = (btn, step) => {
+    if (open !== btn) close();
+    clearTimeout(timer); open = btn;
+    btn.setAttribute('aria-expanded', 'true'); btn.setAttribute('aria-describedby', pop.id);
+    pop.replaceChildren(...[h('strong', null, step.title), !step.unset && h('time', null, [step.note, clock(step.time)].filter(Boolean).join(' ')), h('p', null, step.info), step.edit && editor(btn, step)].filter(Boolean));
+    openPop = { panel, close };
+    pop.hidden = false;
+    // Sit under the point, but stay inside the panel; the arrow still marks the point.
+    const box = panel.getBoundingClientRect(), dot = btn.getBoundingClientRect(), x = dot.left + dot.width / 2 - box.left;
+    const left = Math.max(8, Math.min(x - pop.offsetWidth / 2, box.width - pop.offsetWidth - 8));
+    pop.style.left = `${left}px`; pop.style.top = `${dot.bottom - box.top + 6}px`;
+    pop.style.setProperty('--arrow', `${Math.max(14, Math.min(x - left, pop.offsetWidth - 14))}px`);
+  };
+  const editor = (btn, step) => {
+    const input = h('input', { type: 'datetime-local', required: true, value: localInput(step.time) });
+    const save = v => { const i = [...line.children].indexOf(btn.parentElement); step.edit(v); line.children[i]?.querySelector('button').focus({ preventScroll: true }); close(); };
+    return h('form', { onsubmit: e => { e.preventDefault(); save(new Date(input.value).toISOString()); } }, h('label', null, 'Time', input),
+      h('div', { className: 'row' }, h('button', null, step.logged ? 'Change' : 'Log this time'), h('button', { type: 'button', onclick: () => save(new Date().toISOString()) }, 'Now'),
+        step.logged && h('button', { type: 'button', onclick: () => save(null) }, 'Clear')));
+  };
+  pop.addEventListener('focusin', () => { clearTimeout(timer); pinned = true; });
+  const closeSoon = () => { if (!pinned) { clearTimeout(timer); timer = setTimeout(close, 180); } };
+  pop.addEventListener('pointerenter', () => clearTimeout(timer));
+  pop.addEventListener('pointerleave', closeSoon);
+  line.addEventListener('scroll', close);
+  panel.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+  panel.addEventListener('focusout', e => { if (e.relatedTarget && !panel.contains(e.relatedTarget)) close(); });
+  panel.addEventListener('click', e => { if (!e.target.closest('.timeline button, .pop')) close(); });
+
+  const draw = steps => {
+    close();
+    line.replaceChildren(...steps.map((s, i) => {
+      const btn = h('button', {
+        type: 'button', 'aria-expanded': 'false',
+        onpointerenter: e => { if (e.pointerType === 'mouse' && !pinned) show(btn, s); },
+        onpointerleave: closeSoon,
+        onfocus: () => { if (btn.matches(':focus-visible')) show(btn, s); },
+        onclick: e => { if (open === btn && pinned) return close(); show(btn, s); pinned = true; if (!e.detail) pop.querySelector('input')?.focus(); }, // detail 0: opened from the keyboard
+      }, h('span', { className: 'dot' }), h('strong', null, s.cold && s.key === 'proof' ? 'Refrigerate' : SHORT[s.key]), h('time', null, s.unset ? 'No time yet' : clock(s.time)), s.state && h('span', { className: 'state' }, s.state));
+      const next = steps[i + 1];
+      return h('li', { className: [s.cold && 'cold', s.done && 'done', s.wrong && 'wrong', s.next && 'next', next && 'done' in s && !next.done && 'ahead'].filter(Boolean).join(' ') }, next && !s.unset && next.time > s.time && h('span', { className: 'wait' }, wait((next.time - s.time) / 36e5) + (s.cold ? ' chill' : '')), btn);
+    }));
+    printed.replaceChildren(...steps.map(s => h('li', null, h('time', null, clock(s.time)), h('div', null, h('strong', null, s.title), h('p', null, s.info)))));
+  };
+  panel.append(h('div', { className: 'schedule-head' }, head), line, pop, printed);
+  return { panel, draw };
+}
+
+function schedulePanel(r) {
+  const c = calculate(kitchen(r), cal(r));
+  if (c.errors.length) return [];
+  const from = { v: startFrom ?? (r.mode === 'weights' ? 'mix' : 'feed') };
+  const { panel, draw: drawSteps } = timelinePanel([h('h2', null, 'Schedule'),
+      select('Start from when', from, 'v', { feed: 'I feed the levain', mix: 'the levain goes into the dough' }, v => { startFrom = v; draw(); }),
+      h('label', null, 'At', h('input', { type: 'datetime-local', value: localInput(startAt ?? Date.now()), oninput: e => { startAt = e.target.value || null; draw(); } }))]);
+  function draw() {
+    const text = stepText(c, r), mixed = from.v === 'mix', t0 = feedTime(c, from.v);
+    if (mixed) text.mix = ['Levain goes into the dough', 'Count bulk time from now.'];
+    drawSteps(c.steps.filter(s => !mixed || s.at >= mixOffset(c)).map(s => ({ key: s.key, time: t0 + s.at * 36e5, title: text[s.key][0], info: text[s.key][1], cold: isCold(s.key, r) })));
+  }
+  draw();
+  return [panel];
+}
+
+// --- Recipes ----------------------------------------------------------------
+function recipesView() {
+  const list = [...state.recipes].sort((a, b) => a.name.localeCompare(b.name)), changed = r => r.history?.length ? ` Last changed ${new Date(r.history.at(-1).date).toLocaleDateString([], { month: 'short', day: 'numeric' })}.` : '';
+  return [
+    h('div', { className: 'top' }, h('h1', null, 'Recipes'), h('button', { className: 'primary', onclick: () => openDraft(defaultRecipe()) }, 'New recipe')),
+    list.length ? h('ul', { className: 'list' }, list.map(r => {
+      const bakes = state.bakes.filter(b => b.recipe.id === r.id), scores = bakes.map(score).filter(Boolean);
+      return h('li', null,
+        h('div', null, h('a', { className: 'name', href: '#/', onclick: e => { e.preventDefault(); openDraft(r); } }, r.name),
+          h('div', { className: 'muted' }, `${num(r.hydration)}% hydration, ${num(r.salt)}% salt, ${num(r.levain.pct)}% levain. ${bakes.length} ${bakes.length === 1 ? 'bake' : 'bakes'}${scores.length ? `, best ${num(Math.max(...scores))} / 5` : ''}.${changed(r)}`)),
+        h('button', { className: 'danger', onclick: attempt(async () => {
+          if (!confirm(`Delete “${r.name}”? Its logged bakes are kept.`)) return;
+          await api('DELETE', `recipes/${r.id}`); state.recipes = state.recipes.filter(x => x.id !== r.id);
+          if (draft.id === r.id) { delete draft.id; keepDraft(); } render();
+        }) }, 'Delete'));
+    })) : h('p', { className: 'panel' }, 'No saved recipes yet. Set one up in the calculator, name it, and save it.'),
+  ];
+}
+
+// --- Bakes ------------------------------------------------------------------
+const bakesByDate = () => [...state.bakes].sort((a, b) => b.date.localeCompare(a.date));
+const bakeName = b => b.name?.trim() || b.recipe.name || 'Untitled recipe';
+const recipeName = b => state.recipes.find(r => r.id === b.recipe.id)?.name || b.recipe.name;
+const PROOFING = { under: 'Underproofed', right: 'Just right', over: 'Overproofed' };
+
+function bakesView() {
+  const list = bakesByDate();
+  return [
+    h('div', { className: 'top' }, h('h1', null, 'Bakes')),
+    list.length ? h('ul', { className: 'list' }, list.map(b => h('li', null,
+      h('div', null, h('a', { className: 'name', href: `#/bakes/${b.id}` }, bakeName(b)),
+        h('div', { className: 'muted' }, [bakeName(b) !== recipeName(b) && recipeName(b), day(b.date), `${num(asMade(b).hydration)}% hydration`, PROOFING[b.proofing]].filter(Boolean).join(', '))),
+      h('span', { className: 'score' }, scoreText(b)))))
+      : h('p', { className: 'panel' }, 'No bakes yet. Open the calculator and choose Start a bake.'),
+  ];
+}
+
+let flushBake = async () => {}, refreshBake = () => {}, refreshMenus = () => {};
+async function shrink(file) {
+  const img = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => { throw new Error('This browser can’t open that image type. Try a JPEG or PNG.'); });
+  const k = Math.min(1, 1600 / Math.max(img.width, img.height));
+  const cv = h('canvas', { width: Math.round(img.width * k), height: Math.round(img.height * k) });
+  cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+  return new Promise((ok, no) => cv.toBlob(x => x ? ok(x) : no(new Error('Could not process that photo.')), 'image/jpeg', 0.82));
+}
+
+function bakeView(id) {
+  const b = state.bakes.find(x => x.id === id);
+  if (!b) return [h('h1', null, 'Bake not found'), h('p', null, h('a', { href: '#/bakes' }, 'All bakes'))];
+  const c = calculate(b.recipe), r = b.recipe, coldBulk = r.proof === 'bulk';
+  const planned = r.fermentTempF ?? r.roomTempF;
+  let timer = null;
+  const saved = h('span', { className: 'muted' }, 'Changes save automatically');
+  const push = async () => {
+    clearTimeout(timer); if (!timer) return; timer = null;
+    const { photos, ...data } = b;
+    try { await api('PUT', `bakes/${b.id}`, data); saved.textContent = 'Saved'; }
+    catch (e) { timer = setTimeout(push, 5000); saved.textContent = 'Not saved. Trying again…'; say(e.message, true); throw e; }
+  };
+  flushBake = push;
+  const change = () => { saved.textContent = 'Saving…'; clearTimeout(timer); timer = setTimeout(() => push().catch(() => {}), 600); drawResult(); };
+
+  const result = h('div'), tips = h('section', { className: 'panel' });
+  // What was weighed out. Blank means as planned, and nothing is stored until something is entered.
+  const p = plannedWeights(r), pick = ({ type, brand, name, protein }) => ({ type, protein, ...(brand && { brand }), ...(name && { name }) });
+  const used = b.used ?? { flours: p.flours.map(f => ({ ...pick(f), weight: null })), mixins: p.mixins.map(m => ({ name: m.name, weight: null })), weights: blankWeights() };
+  const useChange = () => { b.used = used; change(); };
+  const amount = (label, obj, key, planned, hint) => field(label, obj, key, { unit: 'g', min: 0, onchange: useChange, placeholder: planned == null ? '' : num(planned), hint });
+  const usedFlours = h('div'), usedMixins = h('div'), made = h('div');
+  const drawUsed = () => {
+    const remove = (list, i, name) => h('button', { type: 'button', 'aria-label': `Remove ${name}`, onclick: () => { list.splice(i, 1); drawUsed(); useChange(); } }, '×');
+    usedFlours.replaceChildren(...used.flours.map((f, i) => h('div', { className: 'line' },
+      flourSelect('Flour', { key: f.brand ?? f.type, name: f.name }, x => { delete f.name; delete f.brand; Object.assign(f, x); drawUsed(); useChange(); }),
+      amount('Weight', f, 'weight', p.flours[i]?.weight), field('Protein', f, 'protein', { unit: '%', min: 0, onchange: useChange }),
+      i >= p.flours.length && remove(used.flours, i, flourName(f)))));
+    usedMixins.replaceChildren(...used.mixins.map((m, i) => i < p.mixins.length ? amount(m.name || 'Mix-in', m, 'weight', p.mixins[i].weight)
+      : h('div', { className: 'line mix' }, field('Mix-in', m, 'name', { type: 'text', onchange: useChange }), amount('Weight', m, 'weight'), remove(used.mixins, i, m.name || 'mix-in'))));
+  };
+  drawUsed();
+  const drawMade = () => {
+    const m = madeRecipe(b), d = calculate(m);
+    if (d.errors.length) { made.replaceChildren(...[...new Set(d.errors)].map(e => h('p', { className: 'error' }, e)), h('p', { className: 'muted' }, 'Until that’s fixed, everything here uses the planned amounts.')); return; }
+    const row = (n, a, z) => h('tr', { className: a !== z ? 'diff' : '' }, h('td', null, n), h('td', null, a), h('td', null, z)), of = (x, fn) => x.errors.length ? '–' : fn(x);
+    made.replaceChildren(h('table', null, h('thead', null, h('tr', null, h('th', null, 'Differences are shaded'), h('th', null, 'Planned'), h('th', null, 'Actual'))), h('tbody', null,
+      row('Hydration', `${num(r.hydration)}%`, `${num(m.hydration)}%`), row('Salt', `${num(r.salt)}%`, `${num(m.salt)}%`), row('Levain', `${num(r.levain.pct)}%`, `${num(m.levain.pct)}%`),
+      row('Flour per part starter', num(r.levain.ratio), num(m.levain.ratio)), row('Total dough', of(c, x => grams(x.doughWeight)), grams(d.doughWeight)))));
+  };
+  // Moving the recipe toward what this bake taught.
+  const picked = new Map();
+  const offers = () => {
+    const now = state.recipes.find(x => x.id === r.id);
+    if (!now || calculate(now).errors.length) return [];
+    const { changes } = advise(b), same = recipeChanges(now, { ...now, ...changes }), newest = !state.bakes.some(x => x !== b && x.recipe.id === r.id && x.date > b.date);
+    const lessons = same.filter(x => x.key === 'riseTarget' && changes.riseTarget != null || x.key === 'tempF').map(x => ({ ...x, on: newest }));
+    const amounts = recipeChanges(now, asMade(b)).filter(x => !['loafWeight', 'tempF', 'riseTarget', 'proof'].includes(x.key));
+    return [...amounts, ...lessons];
+  };
+  const updateRecipe = attempt(async () => {
+    const chosen = offers().filter(x => picked.get(x.key) ?? x.on);
+    if (!chosen.length) return say('Choose what to change first.');
+    state.recipes = (await api('GET', 'state')).recipes;
+    const now = state.recipes.find(x => x.id === r.id);
+    if (!now) { drawResult(); return say('That recipe has been deleted.'); }
+    const next = await saveRecipe(applyChanges(now, chosen), { bake: b });
+    // The calculator may have this recipe open: bring it along, with any unsaved edits.
+    if (draft.id === next.id && draft.updated === now.updated) { draft = { ...applyChanges(draft, chosen), updated: next.updated }; keepDraft(); }
+    picked.clear(); drawResult(); say(`${next.name} updated.`);
+  });
+  const drawUpdate = () => {
+    const now = state.recipes.find(x => x.id === r.id), list = offers();
+    if (!now) return [h('p', { className: 'muted' }, 'This bake’s recipe isn’t saved. Open it in the calculator to save it.'), h('button', { onclick: () => openDraft(r) }, 'Open this recipe')];
+    return [h('h3', null, `Update ${now.name}`),
+      ...(list.length ? [h('p', { className: 'muted' }, 'Tick what should become part of your ideal recipe. This bake keeps its own record.'),
+        h('div', { className: 'ticks' }, list.map(x => h('label', null, h('input', { type: 'checkbox', checked: picked.get(x.key) ?? x.on ?? false, onchange: e => picked.set(x.key, e.target.checked) }), h('span', null, changeText(x)))))]
+        : [h('p', { className: 'muted' }, 'Your recipe already matches this bake.')]),
+      h('div', { className: 'row' }, list.length > 0 && h('button', { className: 'primary', onclick: updateRecipe }, 'Update recipe'), h('button', { onclick: () => openDraft(now) }, 'Open this recipe'))];
+  };
+
+  const plan = timelinePanel([h('h2', null, 'Timeline'), h('span')]), planNote = h('p', { className: 'muted' }), schedule = h('div', { className: 'schedule' }, plan.panel);
+  plan.panel.append(planNote);
+  const drawPlan = () => {
+    const tl = bakeTimeline(b, b.predicted.cal ?? learn(state.bakes.filter(x => x !== b), r.starterId));
+    if (!tl) { plan.draw([]); planNote.textContent = 'This bake’s recipe can’t be calculated, so there is no timeline.'; return; }
+    const m = asMade(b), before = { ...stepText(tl.plan, m), peak: ['Levain peaks', 'It should be domed, bubbly and just about to fall. Logging this teaches the calculator your levain’s speed.'] }, after = stepText(tl.live, m);
+    plan.draw(tl.steps.map(s => {
+      const [title, info] = (['levain', 'autolyse', 'peak', 'mix'].includes(s.key) ? before : after)[s.key], field = STEP_TIME[s.key];
+      return { ...s, title, info, unset: tl.unanchored, cold: isCold(s.key, r), note: s.logged ? 'Logged' : 'Estimated',
+        wrong: tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]),
+        state: tl.unanchored ? '' : tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]) ? 'Check time' : s.logged ? 'Logged' : s.next ? 'Next' : s.done ? '' : 'Estimated',
+        edit: v => { b.times[field] = v; change(); } };
+    }));
+    planNote.replaceChildren(...(tl.outOfOrder ? orderNote(tl) : [note(tl)]));
+    planNote.className = tl.outOfOrder ? 'error' : 'muted';
+  };
+  const note = tl => tl.unanchored ? 'Select any point to set its time, and the rest fill in around it.'
+      : tl.measured ? `Bulk and proof estimates use your measured dough temperature, ${temp(tl.measured)}.` : 'Select a point to log or change its time. The estimates after it update.';
+    ;
+  const orderNote = tl => {
+    const [first, second] = tl.outOfOrder.map(k => tl.steps.find(s => s.key === k)), said = s => `${SHORT[s.key]} (${clock(s.time)})`;
+    const text = `${said(second)} is logged before ${said(first)}. `;
+    if (!tl.fix) return [text + 'Select a point to fix its time.'];
+    const twelve = tl.fix.some(f => new Date(f.to).getHours() % 12 === 0 && tl.steps.find(s => s.key === f.key).time % 864e5 !== f.to % 864e5);
+    return [text, `Did you mean ${tl.fix.map(f => `${SHORT[f.key]} at ${clock(f.to)}`).join(' and ')}?${twelve ? ' (12 AM is midnight, 12 PM is noon.)' : ''} `,
+      h('button', { type: 'button', onclick: () => { for (const f of tl.fix) b.times[STEP_TIME[f.key]] = new Date(f.to).toISOString(); change(); say('Times corrected.'); } }, tl.fix.length > 1 ? 'Correct these times' : 'Correct this time')];
+  };
+  refreshBake = drawPlan;
+  const drawResult = () => {
+    drawPlan(); drawMade();
+    const rows = [['Levain peak', b.predicted.peakH, levainActual(b)], [coldBulk ? 'Bulk before the fridge' : 'Bulk', b.predicted.bulkH, bulkActual(b)]];
+    result.replaceChildren(h('table', null, h('thead', null, h('tr', null, h('th', null, ''), h('th', null, 'Predicted'), h('th', null, 'Actual'))),
+      h('tbody', null, rows.map(([n, p, a]) => h('tr', null, h('td', null, n), h('td', null, dur(p)), h('td', null, dur(a)))),
+        coldBulk && h('tr', null, h('td', null, 'Rise going into the fridge'), h('td', null, b.predicted.fridgeRise == null ? '–' : `${b.predicted.fridgeRise}%`), h('td', null, b.actual.fridgeRisePct ? `${num(b.actual.fridgeRisePct)}%` : '–')),
+        h('tr', null, h('td', null, coldBulk ? 'Rise at end of bulk' : 'Rise'), h('td', null, `${b.predicted.rise}%`), h('td', null, b.actual.risePct ? `${num(b.actual.risePct)}%` : '–')))));
+    const { tips: t } = advise(b);
+    tips.replaceChildren(h('h2', null, 'Next time'),
+      ...(t.length ? t.map(x => h('p', null, typeof x === 'string' ? x : `The dough was ${temp(x.measured)}, not the planned ${temp(x.planned)}. Plan the next bake with the measured temperature.`))
+        : [h('p', { className: 'muted' }, 'Choose how proofed the crumb looks to get a suggestion.')]),
+      ...drawUpdate());
+  };
+  drawResult();
+  const title = h('h1', null, bakeName(b));
+  const photos = h('div', { className: 'photos' });
+  const drawPhotos = () => photos.replaceChildren(...b.photos.map((p, i) => h('figure', null,
+    h('a', { href: `api/photos/${p}`, target: '_blank' }, h('img', { src: `api/photos/${p}`, alt: `${bakeName(b)}, photo ${i + 1}`, loading: 'lazy' })),
+    h('button', { type: 'button', className: 'danger', onclick: attempt(async () => { if (!confirm('Delete this photo?')) return; await api('DELETE', `photos/${p}`); b.photos = b.photos.filter(x => x !== p); drawPhotos(); }) }, 'Delete'))));
+  drawPhotos();
+
+  return [
+    h('div', { className: 'top' }, h('div', null, h('a', { href: '#/bakes' }, 'All bakes'), title, saved),
+      h('button', { className: 'danger', onclick: attempt(async () => {
+        if (!confirm('Delete this bake and its photos?')) return;
+        clearTimeout(timer); timer = null; await api('DELETE', `bakes/${b.id}`); state.bakes = state.bakes.filter(x => x !== b); location.hash = '#/bakes';
+      }) }, 'Delete bake')),
+    h('section', { className: 'panel' }, h('div', { className: 'fields wide' },
+      field('Bake name', b, 'name', { type: 'text', placeholder: r.name || 'Untitled recipe', hint: recipeName(b) ? `Recipe: ${recipeName(b)}. Leave blank to use its name.` : null, onchange: () => { title.textContent = bakeName(b); change(); } }),
+      field('Bake date', b, 'date', { type: 'date', required: true, onchange: v => { if (!v) b.date = localInput(Date.now()).slice(0, 10); change(); } }))),
+    schedule,
+    h('div', { className: 'split' },
+      h('div', null,
+        h('section', { className: 'panel' }, h('h2', null, 'What you used'),
+          h('p', { className: 'muted' }, 'Enter what the scale said. Anything left blank counts as the planned amount, shown in gray.'),
+          usedFlours,
+          h('div', { className: 'fields' }, amount('Water', used.weights, 'water', p.weights.water, 'Not counting the levain'), amount('Levain', used.weights, 'levain', p.weights.levain, 'Added to the dough'), amount('Salt', used.weights, 'salt', p.weights.salt)),
+          usedMixins,
+          h('p', null), h('div', { className: 'row' }, h('button', { type: 'button', onclick: () => { used.flours.push({ type: 'ww', protein: FLOURS.ww.protein, weight: null }); drawUsed(); } }, 'Add flour'),
+            h('button', { type: 'button', onclick: () => { used.mixins.push({ name: '', weight: null }); drawUsed(); } }, 'Add mix-in')),
+          h('h3', null, 'Levain build'),
+          h('div', { className: 'fields' }, amount('Starter', used.weights, 'seed', p.weights.seed), amount('Flour fed', used.weights, 'feedFlour', p.weights.feedFlour), amount('Water fed', used.weights, 'feedWater', p.weights.feedWater)),
+          h('h3', null, 'Planned and actual'), made, h('p', null),
+          h('p', { className: 'muted' }, `Planned at ${temp(planned)}${r.altitudeFt ? `, ${height(r.altitudeFt)} altitude` : ''}. ${FRIDGE[r.proof]}.`),
+          b.starter && h('p', { className: 'muted' }, `Starter: ${b.starter.name}${b.starter.since ? `, ${age(b.starter.since, b.date)} old at this bake` : ''}`)),
+        h('section', { className: 'panel' }, h('h2', null, 'Measurements'),
+          h('div', { className: 'fields' },
+            field('Room temperature', b.actual, 'roomTempF', { unit: 'temp', onchange: change, hint: `Planned ${temp(r.roomTempF)}` }),
+            field('Dough temperature', b.actual, 'doughTempF', { unit: 'temp', onchange: change, hint: `Average during bulk${coldBulk ? ', before the fridge' : ''}. Planned ${temp(planned)}.` }),
+            coldBulk && field('Rise going into the fridge', b.actual, 'fridgeRisePct', { unit: '%', onchange: change }),
+            field('Rise at end of bulk', b.actual, 'risePct', { unit: '%', onchange: change, hint: '50% means 1.5 times the starting volume' }),
+            field('Indoor humidity', b.actual, 'humidity', { unit: '%', min: 0, max: 100, onchange: change, hint: 'Relative humidity. Optional.' }),
+            field('pH at end of bulk', b.actual, 'ph', { onchange: change, hint: 'Optional' }),
+            // Replaced by logged times; shown only for bakes that already have it.
+            b.actual.proofH != null && field('Final proof', b.actual, 'proofH', { unit: 'h', onchange: change }),
+            field('Oven setting', b.actual, 'ovenF', { unit: 'temp', onchange: change, hint: c.errors.length ? null : `Planned ${ovenTemp(c.bake.ovenF)}` }),
+            field('Bake time', b.actual, 'bakeMin', { unit: 'min', onchange: change, hint: c.errors.length ? null : `Planned ${c.bake.low}–${c.bake.high}` }),
+            field('Inside the loaf', b.actual, 'internalF', { unit: 'temp', onchange: change, hint: c.errors.length ? null : `Aim for ${inside(c.bake)}` }),
+            field('Baked weight', b.actual, 'bakedWeight', { unit: 'g per loaf', onchange: change })),
+          h('h3', null, 'Predicted and actual'), result,
+          h('small', null, coldBulk ? 'To teach the calculator your starter’s speed, log Mix dough and Into fridge on the timeline, plus the dough’s temperature and its rise going into the fridge.' : 'To teach the calculator your starter’s speed, log Mix dough and Shape on the timeline, plus dough temperature and rise.'))),
+      h('div', null,
+        h('section', { className: 'panel' }, h('h2', null, 'How it turned out'),
+          choices('Proofing, judged from the crumb', b, 'proofing', Object.entries(PROOFING), change),
+          Object.entries(RATINGS).map(([k, t]) => choices(`${t} (5 is best)`, b.ratings, k, [1, 2, 3, 4, 5].map(n => [n, n]), change)),
+          field('What worked', b, 'worked', { type: 'textarea', onchange: change }), h('p', null),
+          field('What didn’t', b, 'didnt', { type: 'textarea', onchange: change }), h('p', null),
+          field('Change next time', b, 'next', { type: 'textarea', onchange: change })),
+        tips,
+        h('section', { className: 'panel' }, h('h2', null, 'Photos'), photos,
+          h('label', null, 'Add photos', h('input', { type: 'file', accept: 'image/*', multiple: true, onchange: attempt(async e => {
+            const input = e.target;
+            try { for (const f of [...input.files]) { say('Adding photo…', true); b.photos.push((await api('POST', `bakes/${b.id}/photos`, await shrink(f), true)).id); drawPhotos(); } say('Photos added.'); } finally { input.value = ''; }
+          }) }))))),
+  ];
+}
+
+// --- Flours -----------------------------------------------------------------
+function floursView() {
+  return [
+    h('div', { className: 'top' }, h('div', null, h('h1', null, 'Flours'), h('p', { className: 'muted' }, 'Add the flours you use. They appear in every flour menu, grouped by brand.')),
+      h('button', { className: 'primary', onclick: () => { location.hash = '#/flours/new'; } }, 'Add a flour')),
+    ...flourBrands().map(([title, flours]) => h('section', { className: 'panel brand-panel' },
+      h('div', { className: 'brand-head' }, h('h2', null, title),
+        h('a', { href: `#/flours/new/${encodeURIComponent(title === 'No brand' ? '' : title)}`, 'aria-label': `Add a flour to ${title}` }, 'Add flour')),
+      h('ul', { className: 'mine' }, flours.map(f => h('li', null,
+        h('span', null, h('strong', null, f.name), h('small', null, ` ${flourNames[f.type]}, ${f.range ? `${f.range.join('–')}` : num(f.protein)}% protein${f.mine ? '' : f.basis === 'miller' ? '' : ' (check your bag)'}`)),
+        f.mine ? h('a', { className: 'button', href: `#/flours/${f.id}`, 'aria-label': `Edit ${fullName(f)}` }, 'Edit') : h('small', null, 'Built in')))))),
+  ];
+}
+
+function flourView(id, brand = '') {
+  const found = state.flours.find(f => f.id === id);
+  if (!found && id !== 'new') return [h('h1', null, 'Flour not found'), h('p', null, h('a', { href: '#/flours' }, 'All flours'))];
+  const f = { id: uid(), brand, name: '', type: 'bread', protein: null, ...clone(found ?? {}) };
+  const by = { v: f.label ? 'label' : 'percent' }, label = f.label ?? { protein: null, serving: 30 };
+  const amounts = h('div', { className: 'fields wide' }), worked = h('p', { className: 'muted' });
+  const showWorked = () => {
+    const p = labelProtein(label.protein, label.serving);
+    worked.textContent = by.v === 'percent' ? 'From the bag or the miller’s website.'
+      : p ? `That’s ${num(p.pct)}% protein${p.rounded ? `, or anywhere from ${num(p.low)} to ${num(p.high)}% because labels round to the nearest gram` : ''}.`
+        : label.protein > 0 && label.serving > 0 ? 'Protein has to be less than the serving size. Check the label.' : 'Enter both numbers from the nutrition label.';
+  };
+  const draw = () => {
+    amounts.replaceChildren(...(by.v === 'percent' ? [field('Protein', f, 'protein', { unit: '%', min: 0 })]
+      : [field('Protein per serving', label, 'protein', { unit: 'g', min: 0, onchange: showWorked }), field('Serving size', label, 'serving', { unit: 'g', min: 0, onchange: showWorked, hint: 'Use 100 if the label is per 100 g' })]));
+    showWorked();
+  };
+  draw();
+  const save = attempt(async e => {
+    e.preventDefault();
+    f.brand = f.brand.trim(); f.name = f.name.trim();
+    if (!f.name) return say('Enter the flour’s name.');
+    // Match an existing brand's spelling, so "king arthur" joins King Arthur.
+    f.brand = flourBrands().find(([t]) => t.toLowerCase() === f.brand.toLowerCase())?.[0] ?? f.brand;
+    if ([...BRANDS, ...state.flours].some(x => x.id !== f.id && fullName(x).toLowerCase() === fullName(f).toLowerCase())) return say(`${fullName(f)} is already in your list. Give this one a different name.`);
+    const p = by.v === 'label' ? labelProtein(label.protein, label.serving) : null;
+    if (by.v === 'label' && !p) return say('Enter the protein and serving size from the nutrition label.');
+    const protein = p ? +p.pct.toFixed(1) : f.protein;
+    if (!(protein > 0 && protein <= 25)) return say(p ? `That works out to ${num(protein)}% protein, which is too high for flour. Check the label.` : 'Enter the protein %, up to 25. If the bag only shows grams, switch to Nutrition facts.');
+    const done = { id: f.id, brand: f.brand, name: f.name, type: f.type, protein, ...(p && { label }) };
+    await api('PUT', `flours/${f.id}`, done); upsert(state.flours, done); location.hash = '#/flours'; say(`${fullName(done)} saved.`);
+  });
+  return [
+    h('div', { className: 'top' }, h('div', null, h('a', { href: '#/flours' }, 'All flours'), h('h1', null, found ? fullName(found) : 'New flour')),
+      found && h('button', { className: 'danger', onclick: attempt(async () => {
+        if (!confirm(`Delete ${fullName(found)}? Recipes and starters that use it keep their copy.`)) return;
+        await api('DELETE', `flours/${id}`); state.flours = state.flours.filter(x => x.id !== id); location.hash = '#/flours';
+      }) }, 'Delete flour')),
+    h('form', { className: 'narrow', onsubmit: save },
+      h('section', { className: 'panel' }, h('div', { className: 'fields wide' },
+        field('Brand', f, 'brand', { type: 'text', list: 'brand-names', autocomplete: 'off', placeholder: 'e.g. Wheat Montana', hint: 'Pick one or type a new one' }),
+        field('Flour name', f, 'name', { type: 'text', placeholder: 'e.g. Bronze Chief' }),
+        select('Kind of flour', f, 'type', flourNames, () => {}, 'Sets how much whole grain it counts as')),
+        h('datalist', { id: 'brand-names' }, flourBrands().filter(([t]) => t !== 'No brand').map(([t]) => h('option', { value: t })))),
+      h('section', { className: 'panel' }, choices('Enter protein as', by, 'v', [['percent', 'Percentage'], ['label', 'Nutrition facts']], draw), amounts, h('p', null), worked),
+      found && h('p', { className: 'muted' }, 'Changes apply the next time you pick this flour. Recipes keep the protein they were made with.'),
+      h('div', { className: 'row' }, h('button', { className: 'primary' }, 'Save flour'), h('a', { className: 'button', href: '#/flours' }, 'Cancel'))),
+  ];
+}
+
+// --- Starters ---------------------------------------------------------------
+const KEPT = { counter: 'On the counter', fridge: 'In the fridge', proofer: 'In a proofer', dried: 'Dried or frozen as a backup', other: 'Somewhere else' };
+/** Whole years and months between two dates, or days when under a month. */
+function age(since, until = localInput(Date.now()).slice(0, 10)) {
+  const [y, m, d] = since.split('-').map(Number), [y2, m2, d2] = until.split('-').map(Number);
+  const months = (y2 - y) * 12 + m2 - m - (d2 < d ? 1 : 0), n = (v, w) => `${v} ${w}${v === 1 ? '' : 's'}`;
+  if (months < 1) return n(Math.max(0, Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y, m - 1, d)) / 864e5)), 'day');
+  return [Math.floor(months / 12) && n(Math.floor(months / 12), 'year'), months % 12 && n(months % 12, 'month')].filter(Boolean).join(', ');
+}
+function ago(t) {
+  const hrs = (Date.now() - new Date(t)) / 36e5;
+  return hrs < 1 ? 'less than an hour ago' : hrs < 48 ? `${Math.floor(hrs)} ${Math.floor(hrs) === 1 ? 'hour' : 'hours'} ago` : `${Math.floor(hrs / 24)} days ago`;
+}
+const feedDue = s => s.remindHours > 0 && s.lastFed ? Date.parse(s.lastFed) + s.remindHours * 36e5 : null;
+const dueText = t => `${t <= Date.now() ? 'Feeding was due' : 'Next feeding'} ${new Date(t).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
+const saveStarter = async s => { await api('PUT', `starters/${s.id}`, s); upsert(state.starters, s); };
+
+function startersView() {
+  const list = [...state.starters].sort((a, b) => a.name.localeCompare(b.name));
+  return [
+    h('div', { className: 'top' }, h('h1', null, 'Starters'), h('button', { className: 'primary', onclick: () => { location.hash = '#/starters/new'; } }, 'Add a starter')),
+    list.length ? h('ul', { className: 'list' }, list.map(s => {
+      const bakes = state.bakes.filter(b => b.recipe.starterId === s.id).length;
+      return h('li', null,
+        h('div', { className: 'starter' }, h('a', { className: 'name', href: `#/starters/${s.id}` }, s.name),
+          s.since && h('div', { className: 'age' }, `Continuously fed for ${age(s.since)}`),
+          h('div', { className: 'muted' }, [s.keptNote ? `${KEPT[s.kept]} (${s.keptNote})` : KEPT[s.kept], `fed ${s.flours.map(f => `${s.flours.length > 1 ? `${num(f.pct)}% ` : ''}${flourName(f)}`).join(', ')}`, s.often].filter(Boolean).join(' · ')),
+          h('div', { className: 'muted' }, `${s.lastFed ? `Last fed ${ago(s.lastFed)}, ${clock(s.lastFed)}` : 'No feeding logged'} · ${bakes} ${bakes === 1 ? 'bake' : 'bakes'}`),
+          feedDue(s) && h('div', { className: feedDue(s) <= Date.now() ? 'overdue' : 'muted' }, dueText(feedDue(s))),
+          s.containerG > 0 && h('div', { className: 'muted' }, `Empty container: ${num(s.containerG)} g`),
+          s.notes && h('p', { className: 'starter-notes' }, s.notes)),
+        h('div', { className: 'row' }, h('button', { onclick: attempt(async () => { await saveStarter({ ...s, lastFed: new Date().toISOString() }); render(); say(`${s.name} fed.`); }) }, 'Fed now'),
+          h('a', { className: 'button', href: `#/starters/${s.id}/calendar`, 'aria-label': `Add ${s.name} feedings to your calendar` }, 'Add to calendar'),
+          h('a', { className: 'button', href: `#/starters/${s.id}`, 'aria-label': `Edit ${s.name}` }, 'Edit')));
+    })) : h('p', { className: 'panel' }, 'No starters yet. Add yours to track its age, how you keep it and what you feed it. You can then pick it in a recipe.'),
+  ];
+}
+
+function starterView(id) {
+  const found = state.starters.find(x => x.id === id);
+  if (!found && id !== 'new') return [h('h1', null, 'Starter not found'), h('p', null, h('a', { href: '#/starters' }, 'All starters'))];
+  const s = found ? clone(found) : { id: uid(), name: '', since: '', kept: 'counter', keptNote: '', often: '', flours: [{ type: 'bread', pct: 100, protein: FLOURS.bread.protein }], lastFed: null, containerG: null, remindHours: null, notes: '' };
+  const days = !(s.remindHours > 0) || s.remindHours % 24 === 0, remind = { n: s.remindHours > 0 ? s.remindHours / (days ? 24 : 1) : null, unit: days ? 'days' : 'hours' };
+  const fed = { v: s.lastFed ? localInput(s.lastFed) : '' }, rows = h('div'), old = h('p', { className: 'muted' });
+  const showAge = () => { old.textContent = s.since && s.since <= localInput(Date.now()).slice(0, 10) ? `Continuously fed for ${age(s.since)}.` : 'A rough date is fine. If it was a gift, use the date the original was started, if you know it.'; };
+  const draw = () => rows.replaceChildren(...s.flours.map((f, i) => h('div', { className: 'line mix' },
+    flourSelect('Flour', { key: f.brand ?? f.type, name: f.name }, p => { delete f.name; delete f.brand; Object.assign(f, p); draw(); }),
+    field('Share', f, 'pct', { unit: '%', min: 0 }),
+    h('button', { type: 'button', 'aria-label': `Remove ${flourName(f)}`, disabled: s.flours.length === 1, onclick: () => { s.flours.splice(i, 1); draw(); } }, '×'))));
+  draw(); showAge(); refreshMenus = draw;
+  const save = attempt(async e => {
+    e.preventDefault();
+    s.name = s.name.trim();
+    if (!s.name) return say('Give your starter a name first.');
+    if (s.since && s.since > localInput(Date.now()).slice(0, 10)) return say('The date it was started can’t be in the future.');
+    const total = s.flours.reduce((t, f) => t + (f.pct || 0), 0);
+    if (Math.abs(total - 100) > 0.5) return say(`The feeding flours add up to ${num(total)}%. They need to total 100%.`);
+    s.lastFed = fed.v ? new Date(fed.v).toISOString() : null;
+    if (s.containerG != null && !(s.containerG >= 0)) return say('The container weight can’t be negative.');
+    if (remind.n != null && !(remind.n > 0)) return say('Enter how often you feed it, or leave it blank.');
+    s.remindHours = remind.n == null ? null : remind.n * (remind.unit === 'days' ? 24 : 1);
+    await saveStarter(s); location.hash = '#/starters'; say(`${s.name} saved.`);
+  });
+  return [
+    h('div', { className: 'top' }, h('div', null, h('a', { href: '#/starters' }, 'All starters'), h('h1', null, found ? found.name : 'New starter')),
+      found && h('button', { className: 'danger', onclick: attempt(async () => {
+        if (!confirm(`Delete ${found.name}? Bakes made with it are kept.`)) return;
+        await api('DELETE', `starters/${id}`); state.starters = state.starters.filter(x => x.id !== id); location.hash = '#/starters';
+      }) }, 'Delete starter')),
+    h('form', { className: 'narrow', onsubmit: save },
+      h('section', { className: 'panel' }, h('div', { className: 'fields wide' },
+        field('Name', s, 'name', { type: 'text', placeholder: 'e.g. Doughlene' }),
+        field('Continuously fed since', s, 'since', { type: 'date', onchange: showAge })), old),
+      h('section', { className: 'panel' }, h('h2', null, 'How you keep it'), h('div', { className: 'fields wide' },
+        select('Stored', s, 'kept', KEPT),
+        field('Storage details', s, 'keptNote', { type: 'text', placeholder: 'e.g. glass jar, loose lid, 38°F' }),
+        field('How often you feed it', s, 'often', { type: 'text', placeholder: 'e.g. every Friday at 1:5:5' }),
+        field('Last fed', fed, 'v', { type: 'datetime-local' }),
+        field('Container weight', s, 'containerG', { unit: 'g', min: 0, hint: 'Empty. Subtract it from the scale reading to get the starter’s weight.' }))),
+      h('section', { className: 'panel' }, h('h2', null, 'Feeding schedule'), h('div', { className: 'fields' },
+        field('Feed every', remind, 'n', { min: 0, placeholder: 'Not set' }), select('Counted in', remind, 'unit', { days: 'Days', hours: 'Hours' })), h('p', null),
+        h('p', { className: 'muted' }, 'Shows when the next feeding is due, counted from the last one. For a reminder, save, then choose Add to calendar on the Starters page.')),
+      h('section', { className: 'panel' }, h('h2', null, 'Feeding flour'), rows,
+        h('button', { type: 'button', onclick: () => { s.flours.push({ type: 'rye', pct: 0, protein: FLOURS.rye.protein }); draw(); } }, 'Add flour')),
+      h('section', { className: 'panel' }, field('Notes', s, 'notes', { type: 'textarea', placeholder: 'Where it came from, how it smells, how quickly it rises…' })),
+      h('div', { className: 'row' }, h('button', { className: 'primary' }, 'Save starter'), h('a', { className: 'button', href: '#/starters' }, 'Cancel'))),
+  ];
+}
+
+// --- What works -------------------------------------------------------------
+const factorText = f => f.value == null ? '–' : f.unit === 'temp' ? temp(f.value) : f.unit === 'h' ? dur(f.value) : num(f.value) + f.unit;
+
+function insightsView() {
+  const rated = bakesByDate().filter(b => score(b)), good = rated.filter(b => score(b) >= 4), rest = rated.filter(b => score(b) < 4);
+  const avg = (list, i) => { const all = list.map(b => factorValues(b)[i]), v = all.map(f => f.value).filter(x => x != null); return v.length ? { ...all[0], value: v.reduce((a, x) => a + x, 0) / v.length } : { value: null }; };
+  const enough = good.length >= 2 && rest.length >= 2;
+  const k = cal(), pct = x => x > 1.02 ? `${Math.round((x - 1) * 100)}% slower than` : x < 0.98 ? `${Math.round((1 - x) * 100)}% faster than` : 'in line with';
+  const notes = (title, key) => { const n = bakesByDate().filter(b => b[key]?.trim()); return h('section', { className: 'panel' }, h('h2', null, title), n.length ? h('ul', { className: 'notes' }, n.map(b => h('li', null, b[key].trim(), ' ', h('a', { href: `#/bakes/${b.id}` }, `${bakeName(b)}, ${day(b.date)}`)))) : h('p', { className: 'muted' }, 'Nothing noted yet.')); };
+
+  let compare = null;
+  const all = bakesByDate();
+  if (all.length >= 2) {
+    const pick = { a: all[0].id, b: all[1].id }, opts = Object.fromEntries(all.map(b => [b.id, `${day(b.date)}: ${bakeName(b)} (${scoreText(b)})`]));
+    const table = h('div', { className: 'scroll' });
+    const draw = () => {
+      const [x, y] = [pick.a, pick.b].map(i => state.bakes.find(b => b.id === i)), fx = factorValues(x), fy = factorValues(y);
+      const flour = b => asMade(b).flours.filter(f => f.pct).map(f => `${num(f.pct)}% ${flourName(f)}`).join(', ');
+      const rows = [...fx.map((f, i) => [f.label, factorText(f), factorText(fy[i])]), ['Flour', flour(x), flour(y)], ['Fridge', FRIDGE[x.recipe.proof], FRIDGE[y.recipe.proof]], ['Starter', x.starter?.name ?? '–', y.starter?.name ?? '–'], ['Kneading', KNEAD[x.recipe.knead] ?? '–', KNEAD[y.recipe.knead] ?? '–'], ['Proofing', PROOFING[x.proofing] ?? '–', PROOFING[y.proofing] ?? '–'],
+        ...Object.entries(RATINGS).map(([key, t]) => [t, String(x.ratings[key] ?? '–'), String(y.ratings[key] ?? '–')])];
+      table.replaceChildren(h('table', null, h('thead', null, h('tr', null, h('th', null, 'Differences are shaded'), h('th', null, 'First'), h('th', null, 'Second'))),
+        h('tbody', null, rows.map(([n, p, q]) => h('tr', { className: p !== q ? 'diff' : '' }, h('td', null, n), h('td', null, p), h('td', null, q))))));
+    };
+    draw();
+    compare = h('section', { className: 'panel' }, h('h2', null, 'Compare two bakes'), h('div', { className: 'fields wide' }, select('First', pick, 'a', opts, draw), select('Second', pick, 'b', opts, draw)), h('p', null), table);
+  }
+  return [
+    h('div', { className: 'top' }, h('h1', null, 'What works')),
+    h('section', { className: 'panel' }, h('h2', null, 'Your best bakes against the rest'),
+      enough ? [h('div', { className: 'scroll' }, h('table', null,
+        h('thead', null, h('tr', null, h('th', null, 'Average'), h('th', null, `Rated 4 or higher (${good.length})`), h('th', null, `Below 4 (${rest.length})`))),
+        h('tbody', null, factorValues(good[0]).map((f, i) => h('tr', null, h('td', null, f.label), h('td', null, factorText(avg(good, i))), h('td', null, factorText(avg(rest, i)))))))),
+      h('p', null), h('p', { className: 'muted' }, 'These are patterns, not proof. If you change one thing at a time, you’ll know what made the difference.')]
+        : h('p', { className: 'muted' }, `This needs at least two bakes rated 4 or higher and two rated below 4. You have ${good.length} and ${rest.length}.`)),
+    h('section', { className: 'panel' }, h('h2', null, 'Your starter’s speed'),
+      k.bulkN || k.levainN ? [k.bulkN > 0 && h('p', null, `Bulk runs ${pct(k.bulk)} the published timings, from ${k.bulkN} logged ${k.bulkN === 1 ? 'bake' : 'bakes'}.`), k.levainN > 0 && h('p', null, `Levain peaks ${pct(k.levain)} the published timings, from ${k.levainN} logged ${k.levainN === 1 ? 'bake' : 'bakes'}.`),
+        state.starters.map(s => { const o = learn(state.bakes.filter(b => b.recipe.starterId === s.id)); return o.bulkN > 0 && h('p', null, `With ${s.name}, bulk runs ${pct(o.bulk)} the published timings, from ${o.bulkN} logged ${o.bulkN === 1 ? 'bake' : 'bakes'}.`); }),
+        h('p', { className: 'muted' }, 'The calculator already applies this. It uses your 10 latest bakes and moves cautiously until you have several.')]
+        : h('p', { className: 'muted' }, 'Log bulk times, dough temperature and rise in a bake to see this.')),
+    compare, h('div', { className: 'split' }, notes('What worked', 'worked'), notes('What didn’t', 'didnt')),
+  ];
+}
+
+// --- Backup and settings ----------------------------------------------------
+function feedingCalendarView(id) {
+  const s = state.starters.find(x => x.id === id);
+  if (!s) return [h('h1', null, 'Starter not found'), h('p', null, h('a', { href: '#/starters' }, 'All starters'))];
+  const hours = s.remindHours > 0 ? s.remindHours : s.kept === 'fridge' ? 168 : 24, due = feedDue(s), tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1); tomorrow.setHours(9, 0, 0, 0);
+  const f = { n: hours % 24 ? hours : hours / 24, unit: hours % 24 ? 'hours' : 'days', start: localInput(due > Date.now() ? due : tomorrow) }, links = h('div');
+  const draw = () => {
+    const every = f.n * (f.unit === 'days' ? 24 : 1), wrong = scheduleError(every, f.start);
+    links.replaceChildren(...(wrong ? [h('p', { className: 'error' }, wrong)] : [
+      h('a', { className: 'button primary', href: `api/starters/${s.id}/calendar.ics?${new URLSearchParams({ hours: every, start: f.start })}` }, 'Add to calendar'),
+      h('p', null), h('p', { className: 'muted' }, `Repeats ${every < 24 ? `${24 / every} times a day, as ${24 / every} daily events` : every === 24 ? 'every day' : `every ${every / 24} days`}, with no end date.`)]));
+  };
+  draw();
+  return [
+    h('div', { className: 'top' }, h('div', null, h('a', { href: '#/starters' }, 'All starters'), h('h1', null, `Feeding reminder for ${s.name}`))),
+    h('div', { className: 'narrow' }, h('section', { className: 'panel' }, h('div', { className: 'fields wide' },
+      field('Repeat every', f, 'n', { min: 1, onchange: draw }), select('Counted in', f, 'unit', { days: 'Days', hours: 'Hours' }, draw), field('Starting', f, 'start', { type: 'datetime-local', onchange: draw })), h('p', null), links),
+      h('details', null, h('summary', null, 'Using Google Calendar?'),
+        h('p', null, 'On an iPhone, add your Google account to the Apple Calendar app in Settings. Then choose your Google calendar when you add the event, and it appears in Google too.'),
+        h('p', null, 'On a computer, choose Add to calendar to download the file. In Google Calendar, open Settings, then Import & export, and import it.')),
+      h('p', { className: 'muted' }, 'The event stays on this schedule even if you feed early or late. To change or stop it, edit or delete it in your calendar.')),
+  ];
+}
+
+// --- Accounts ---------------------------------------------------------------
+async function signInView() {
+  document.querySelector('nav').hidden = true;
+  const { setup } = await api('GET', 'session'), f = { name: '', username: '', password: '' };
+  const go = attempt(async e => {
+    e.preventDefault();
+    await api('POST', setup ? 'setup' : 'login', setup ? f : { username: f.username, password: f.password });
+    await load(); render(); main.focus({ preventScroll: true });
+  });
+  main.replaceChildren(h('form', { className: 'sign-in', onsubmit: go }, h('section', { className: 'panel' },
+    h('h1', null, setup ? 'Welcome' : 'Sign in'),
+    setup && h('p', { className: 'muted' }, 'Create the first account. It’s the administrator, and can add accounts for other people.'),
+    setup && field('Your name', f, 'name', { type: 'text', autocomplete: 'name', required: true }),
+    field('Username', f, 'username', { type: 'text', autocomplete: 'username', autocapitalize: 'none', spellcheck: false, required: true }),
+    field('Password', f, 'password', { type: 'password', autocomplete: setup ? 'new-password' : 'current-password', required: true, hint: setup ? 'At least 8 characters' : null }),
+    h('button', { className: 'primary' }, setup ? 'Create account' : 'Sign in'),
+    !setup && h('p', { className: 'muted' }, 'Forgot your password? Ask whoever runs this server to reset it.'))));
+}
+
+function accountView() {
+  const me = state.user, pw = { current: '', next: '' }, add = { name: '', username: '', password: '' };
+  const people = attempt(async () => { await load(); render(); });
+  const change = attempt(async e => {
+    e.preventDefault(); await api('PUT', 'password', pw); e.target.reset(); Object.assign(pw, { current: '', next: '' }); say('Password changed. Your other devices are signed out.');
+  });
+  const password = (label, obj, key, kind) => field(label, obj, key, { type: 'password', autocomplete: kind, required: true });
+  return [
+    h('div', { className: 'top' }, h('div', null, h('h1', null, 'Account'), h('p', { className: 'muted' }, `Signed in as ${me.name} (${me.username})${me.admin ? ', administrator' : ''}`)),
+      h('button', { onclick: attempt(async () => { await api('POST', 'logout'); location.hash = ''; location.reload(); }) }, 'Sign out')),
+    h('form', { className: 'panel', onsubmit: change }, h('h2', null, 'Change your password'),
+      h('div', { className: 'fields wide' }, password('Current password', pw, 'current', 'current-password'), password('New password', pw, 'next', 'new-password')),
+      h('p', null), h('button', null, 'Change password')),
+    me.admin && h('section', { className: 'panel' }, h('h2', null, 'People'), h('p', { className: 'muted' }, 'Everyone has their own recipes, bakes, starters and flours, and can’t see anyone else’s. Your backups include everyone’s data.'),
+      h('ul', { className: 'mine' }, state.users.map(u => h('li', null, h('span', null, h('strong', null, u.name), h('small', null, ` ${u.username}${u.admin ? ', administrator' : ''}`)),
+        u.id !== me.id && [
+          h('button', { 'aria-label': `Reset password for ${u.name}`, onclick: attempt(async () => { const next = prompt(`New password for ${u.name}, at least 8 characters:`); if (next == null) return; await api('PUT', `users/${u.id}`, { password: next }); say(`Password changed for ${u.name}.`); }) }, 'Reset password'),
+          h('button', { 'aria-label': `${u.admin ? 'Remove administrator from' : 'Make administrator:'} ${u.name}`, onclick: attempt(async () => { await api('PUT', `users/${u.id}`, { admin: !u.admin }); await people(); }) }, u.admin ? 'Remove admin' : 'Make admin'),
+          h('button', { className: 'danger', 'aria-label': `Delete ${u.name}`, onclick: attempt(async () => { if (!confirm(`Delete ${u.name}’s account and everything they’ve saved?`)) return; await api('DELETE', `users/${u.id}`); await people(); say(`${u.name} deleted.`); }) }, 'Delete')]))),
+      h('form', { onsubmit: attempt(async e => { e.preventDefault(); const { user } = await api('POST', 'users', add); await people(); say(`${user.name} added. Give them their username and password.`); }) }, h('h3', null, 'Add someone'),
+        h('div', { className: 'fields wide' }, field('Name', add, 'name', { type: 'text', autocomplete: 'off', required: true }), field('Username', add, 'username', { type: 'text', autocomplete: 'off', autocapitalize: 'none', required: true }),
+          field('Starting password', add, 'password', { type: 'text', autocomplete: 'off', required: true, hint: 'At least 8 characters. They can change it here later.' })),
+        h('p', null), h('button', { className: 'primary' }, 'Add person'))),
+  ];
+}
+
+function backupView() {
+  const s = state.backup, when = t => t ? new Date(t).toLocaleString() : 'Never';
+  const unit = { unit: state.settings.unit ?? 'F' };
+  const file = h('input', { type: 'file', accept: '.zip,application/zip', 'aria-label': 'Backup zip' });
+  return [
+    h('div', { className: 'top' }, h('h1', null, 'Backup and settings')),
+    s && h('section', { className: 'panel' }, h('h2', null, 'Automatic backups'), h('p', { className: 'muted' }, 'These cover everyone on this server.'),
+      h('table', null, h('tbody', null,
+        h('tr', null, h('td', null, 'Daily, to a folder'), h('td', null, `Last: ${when(s.folderAt)}`)),
+        h('tr', null, h('td', null, s.emailOn ? `Every ${s.emailDays} days, to ${s.emailTo}` : 'By email'), h('td', null, s.emailOn ? `Last: ${when(s.emailAt)}` : 'Not set up')))),
+      h('p', null), s.folderError && h('p', { className: 'error' }, `Folder backup failed: ${s.folderError}`), s.emailError && h('p', { className: 'error' }, `Email backup failed: ${s.emailError}`),
+      h('p', { className: 'muted' }, `Folder: ${s.folder}. Backups run only when something has changed, and the 30 newest are kept. The README explains how to use iCloud Drive or email.`),
+      h('div', { className: 'row' },
+        h('button', { className: 'primary', onclick: attempt(async e => { e.target.disabled = true; say('Backing up…', true); try { state.backup = await api('POST', 'backup/run'); } finally { e.target.disabled = false; } render(); say(state.backup.folderError || state.backup.emailError ? 'The backup had a problem. See the details above.' : 'Backup finished.'); }) }, 'Back up now'),
+        h('a', { className: 'button', href: 'api/backup/full', download: '' }, 'Download server backup'))),
+    h('section', { className: 'panel' }, h('h2', null, 'Your data'), h('p', null, 'Download your own recipes, bakes, starters, flours and photos. You can restore the file below, here or on another server.'),
+      h('a', { className: 'button', href: 'api/backup', download: '' }, 'Download zip')),
+    h('section', { className: 'panel' }, h('h2', null, 'Restore from a zip'), h('p', null, 'This replaces all of your recipes, bakes, starters, flours and photos. Nobody else’s data changes. Use a zip from Your data above; the server saves a copy of what’s here now first.'),
+      h('div', { className: 'row' }, file, h('button', { onclick: attempt(async () => {
+        if (!file.files[0]) return say('Choose a backup zip first.');
+        if (!confirm('Replace everything with this backup?')) return;
+        say('Restoring…', true); await api('POST', 'restore', file.files[0], true); await load(); render(); say('Backup restored.');
+      }) }, 'Restore'))),
+    h('section', { className: 'panel' }, h('h2', null, 'Units'), choices('Temperature', unit, 'unit', [['F', '°F'], ['C', '°C']], attempt(async () => { await api('PUT', 'settings', unit); Object.assign(state.settings, unit); say('Units updated.'); }))),
+    h('section', { className: 'panel' }, h('h2', null, 'Where the predictions come from'),
+      h('p', null, 'Temperature response follows the sourdough yeast growth model in ', h('a', { href: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC106434' }, 'Gänzle et al. 1998'), '. Bulk timing is fitted to ', h('a', { href: 'https://thesourdoughjourney.com/wp-content/uploads/2023/01/Bulk-Fermentation-Timetables-V1.0.pdf' }, 'The Sourdough Journey’s timetables'), ' with a 5% average error. Rise targets come from its ', h('a', { href: 'https://thesourdoughjourney.com/wp-content/uploads/2024/08/TSJ-Dough-Temping-Guide.pdf' }, 'dough temping guide'), '. Levain peaks are matched to ', h('a', { href: 'https://www.kingarthurbaking.com/blog/2025/03/13/sourdough-feeding-ratios' }, 'King Arthur’s feeding trials'), '.'),
+      h('p', null, 'Brand protein figures were looked up in December 2026. King Arthur, Central Milling and Bob’s Red Mill figures, and Caputo Manitoba Oro, come from the millers. The rest come from ', h('a', { href: 'https://www.americastestkitchen.com/cookscountry/taste_tests/13-flour' }, 'America’s Test Kitchen'), ', retailers and baker-compiled lists. Millers change their flours, so check your bag.'),
+      h('p', null, 'Boiling point and gas expansion at altitude are standard physics. The oven increase and convection reduction come from King Arthur’s ', h('a', { href: 'https://www.kingarthurbaking.com/recipe/high-altitude-baking.html' }, 'high-altitude'), ' and ', h('a', { href: 'https://www.kingarthurbaking.com/blog/2025/03/19/convection-oven-baking' }, 'convection'), ' guides, checked against ', h('a', { href: 'https://www.theperfectloaf.com/how-to-bake-sourdough-bread-at-high-altitude/' }, 'The Perfect Loaf'), '. Bake time is an estimate.'),
+      h('p', null, 'Autolyse time, comfortable hydration, room-temperature proof time, how fast dough cools in the fridge, and the small adjustments for salt, whole grain and hydration are bakers’ rules of thumb, not measurements.')),
+  ];
+}
+
+// --- Routing ----------------------------------------------------------------
+function render() {
+  const [, page = '', id, extra] = location.hash.split('/');
+  refreshMenus = () => {};
+  const views = { '': calculatorView, recipes: recipesView, bakes: () => id ? bakeView(id) : bakesView(), starters: () => extra === 'calendar' ? feedingCalendarView(id) : id ? starterView(id) : startersView(), flours: () => id ? flourView(id, decodeURIComponent(extra ?? '')) : floursView(), insights: insightsView, backup: backupView, account: accountView };
+  main.replaceChildren(...(views[page] ?? calculatorView)().filter(Boolean));
+  for (const a of document.querySelectorAll('nav a')) { if (a.hash.split('/')[1] === page) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); }
+}
+let visit = 0;
+addEventListener('hashchange', async () => {
+  if (!state.user) return;
+  const mine = ++visit;
+  // Fetch before showing a page, so changes made on another device are there. Unsaved edits are sent first.
+  try { await flushBake(); await flushSettings(); await load(); } catch (e) { say(e.message, true); }
+  if (mine !== visit || !state.user) return;
+  refreshBake = () => {}; render(); scrollTo(0, 0); main.focus({ preventScroll: true });
+});
+addEventListener('visibilitychange', async () => {
+  if (!state.user) return;
+  if (document.hidden) return flushBake().catch(() => {});
+  refreshBake();
+  const [, page = '', id] = location.hash.split('/');
+  if (page === 'bakes' && id) return; // being edited
+  const now = visit;
+  try { await flushSettings(); await load(); } catch { return; }
+  if (now !== visit) return;
+  if (page && !id && !['backup', 'account'].includes(page)) render(); else if (!main.contains(document.activeElement) || document.activeElement === main) refreshMenus();
+});
+
+api('GET', 'session').then(({ user }) => user ? load().then(render) : signInView()).catch(e => main.replaceChildren(h('h1', null, 'Couldn’t load your data'), h('p', null, e.message), h('button', { onclick: () => location.reload() }, 'Try again')));

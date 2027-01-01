@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Sourdough-Calculator</Name>
+  <Repository>ghcr.io/OWNER/sourdough-calculator:latest</Repository>
+  <Registry>https://github.com/OWNER/sourdough-calculator/pkgs/container/sourdough-calculator</Registry>
+  <Network>bridge</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/OWNER/sourdough-calculator/issues</Support>
+  <Project>https://github.com/OWNER/sourdough-calculator</Project>
+  <Overview>Sourdough recipe calculator and bake tracker. Works out flour, water, levain and salt from baker's percentages or weights, predicts levain peak and bulk fermentation from temperature, and lays out a timeline for the day. Log what you really used, rate each bake, track starters and flours, and let recipes improve over time. Each person signs in to their own private data. Open the web page after installing to create the first account, which is the administrator.</Overview>
+  <Category>Productivity: Tools:Utilities</Category>
+  <WebUI>http://[IP]:[PORT:3000]</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/OWNER/sourdough-calculator/main/templates/sourdough-calculator.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/OWNER/sourdough-calculator/main/icon.png</Icon>
+  <ExtraSearchTerms>bread baking baker hydration starter levain recipe fermentation</ExtraSearchTerms>
+  <Config Name="Web page port" Target="3000" Default="3000" Mode="tcp" Description="Port for the web page. Change it if 3000 is already in use." Type="Port" Display="always" Required="true" Mask="false"/>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/sourdough-calculator" Mode="rw" Description="The database, including photos. Best kept on a cache drive or pool." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="Backups" Target="/backups" Default="/mnt/user/appdata/sourdough-calculator-backups" Mode="rw" Description="Daily backups, newest 30 kept. Point this at a share on the array so it isn't on the same drive as the data." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="Photo limit per person (MB)" Target="PHOTO_LIMIT_MB" Default="2000" Mode="" Description="How much space each person's photos can use." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Email server" Target="SMTP_HOST" Default="" Mode="" Description="Optional, for emailed backups. For example smtp.gmail.com." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Email port" Target="SMTP_PORT" Default="587" Mode="" Description="Usually 587, or 465 for implicit TLS." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Email username" Target="SMTP_USER" Default="" Mode="" Description="Also the sender, unless you set one below." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Email password" Target="SMTP_PASS" Default="" Mode="" Description="Most providers need an app-specific password." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Email sender" Target="SMTP_FROM" Default="" Mode="" Description="Optional. The address backups come from." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Send backups to" Target="BACKUP_EMAIL_TO" Default="" Mode="" Description="Address for emailed backups. They contain everyone's data." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User the app runs as. 99 is nobody on Unraid." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group the app runs as. 100 is users on Unraid." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+</Container>

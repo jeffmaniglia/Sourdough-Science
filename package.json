@@ -1,0 +1,20 @@
+{
+  "name": "sourdough-calculator",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/calc.test.js test/server.test.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "12.4.1",
+    "fflate": "^0.8.4",
+    "nodemailer": "^11.4.1"
+  },
+  "description": "Self-hosted sourdough recipe calculator and bake tracker",
+  "license": "MIT"
+}

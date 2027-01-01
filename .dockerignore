@@ -1,0 +1,8 @@
+*
+!package.json
+!package-lock.json
+!server.js
+!accounts.js
+!manage.js
+!docker-entrypoint.sh
+!public

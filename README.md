@@ -1,0 +1,101 @@
+# Sourdough Calculator
+
+Works out ingredient weights, levain build and fermentation timing for sourdough, then tracks each bake so you can see what worked.
+
+## Install
+
+### Unraid
+
+Install **Sourdough-Calculator** from Community Applications, then open its web page. To try it before it's listed there, go to Docker > Add Container and fill in the image `ghcr.io/OWNER/sourdough-calculator:latest`, port 3000, and folders for `/data` and `/backups`.
+
+### Docker
+
+```
+docker run -d --name sourdough --restart unless-stopped -p 3000:3000 \
+  -e PUID=1000 -e PGID=1000 \
+  -v ./data:/data -v ./backups:/backups \
+  ghcr.io/OWNER/sourdough-calculator:latest
+```
+
+Or use `docker compose up -d` with the included `docker-compose.yml`.
+
+### Without Docker
+
+Needs Node 20 or newer. Run `npm install`, then `npm start`, and open http://localhost:3000. Data is stored in `data/`.
+
+## First use and accounts
+
+The first person to open the page creates the administrator account, so do that right after installing. Administrators add other people on the Account page and give them a starting password. Nobody can sign up on their own.
+
+Each person sees only their own recipes, bakes, starters and flours. Whoever runs the server can reach the database and its backups, so let people know that.
+
+If an administrator forgets their password:
+
+```
+docker exec -it Sourdough-Calculator node manage.js reset-password <username>
+```
+
+Use your container's name. Without Docker, run `node manage.js reset-password <username>`.
+
+## Access from outside your home
+
+Don't forward the port on your router: the app itself speaks plain HTTP, so passwords would travel unencrypted. Use a VPN such as Tailscale, or put it behind something that adds HTTPS, such as Cloudflare Tunnel, Nginx Proxy Manager or SWAG. Create the administrator account before making it reachable.
+
+## Backups
+
+If anything has changed, the whole server is backed up daily to the backup folder, and the newest 30 are kept. To get them by email every week too, set `SMTP_HOST`, `SMTP_USER`, `SMTP_PASS` and `BACKUP_EMAIL_TO`. If the zip is over 18 MB, photos are left out of the email. Without Docker, copy `.env.example` to `.env` for these settings; pointing `BACKUP_DIR` at an iCloud Drive folder gets them into iCloud.
+
+Backups aren't encrypted. They contain everyone's data, and passwords only as salted hashes.
+
+- **One person's data:** anyone can download their own from the Backup page and restore it there, on this server or another.
+- **The whole server:** stop the app, take `sourdough.db` out of the backup zip, and put it in the data folder in place of the current one. Delete `sourdough.db-wal` and `sourdough.db-shm` if they're there, then start the app.
+
+## Feedback
+
+Please report bugs and ideas at https://github.com/OWNER/sourdough-calculator/issues.
+
+## How it calculates
+
+- Hydration and salt are percentages of all flour, including flour in the levain.
+- Levain % is levain weight against the flour added to the dough, which is how most recipes state "20% starter".
+- Prediction sources and their limits are listed on the Backup page and in `public/calc.js`.
+- Predictions adjust to your starter from bakes with bulk start, bulk end, dough temperature and rise logged.
+
+## Test
+
+```
+npm test
+```
+
+## Two ways to enter a dough
+
+- **Percentages** plans a dough from a target weight.
+- **Weights** takes the grams you used and works out the percentages. Use it for a dough you've already started or a past bake.
+
+## Altitude and oven
+
+Altitude and oven type are set once, on the calculator, and apply to every recipe. They adjust the oven setting, bake time, the loaf temperature to aim for, and bulk time. Each bake keeps the values it was logged with.
+
+## Planning from goal times
+
+In the Levain section, switch "Plan it by" to **Goal times** and enter when you want the levain to peak and how long bulk should take. The app works out the feeding ratio and levain amount, and keeps them matched if you change the temperature or anything else.
+
+## Starters
+
+The Starters page tracks each starter's age, storage, feeding flour, last feeding and notes. Pick a starter in a recipe's Levain section and its timing is learned from its own bakes.
+
+### Feeding reminders
+
+Set "Feed every" on a starter to see when it's next due. For a reminder, choose **Add to calendar** on the Starters page, pick how often and when to start, and add the repeating event to Apple Calendar or Outlook. For Google Calendar, import the downloaded file on a computer, or add your Google account to the iPhone's Calendar app and pick that calendar. Your calendar does the reminding, so the app doesn't need to be running. The event keeps its own schedule; change or delete it in your calendar.
+
+## Flours
+
+The Flours page lists built-in and saved flours by brand. Add as many flours as you like to a brand, entering protein as a percentage or from the nutrition label. They appear in every flour menu. Recipes and starters keep their own copy, so editing or deleting a flour doesn't change them.
+
+## Recipes and bakes
+
+A recipe is your ideal, and it changes over time. Starting a bake copies the recipe as that bake's plan. On the bake's page, give the bake its own name, enter what you really weighed, and compare planned with actual. Predictions and "What works" use the actual amounts. Under "Next time", tick what should carry over and choose Update recipe. The recipe keeps a dated list of its changes; earlier bakes keep their own record.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
