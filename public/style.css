@@ -88,8 +88,12 @@ p, td { overflow-wrap: anywhere; }
   .line { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 42px; } .line:not(.mix) > label:first-child { grid-column: 1 / -1; }
 }
 
-.stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 0 16px; align-items: start; }
-.stages .panel { padding: 14px 16px; } .stages .panel > p:last-child { margin-bottom: 0; } .stage-bake { grid-column: 1 / -1; }
+.stages { margin-bottom: 16px; } .stage { margin: 0 0 8px; padding: 0; } .stage.current { border-color: var(--accent); box-shadow: inset 4px 0 0 var(--accent); }
+.stage > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 12px 16px; list-style: none; } .stage > summary::-webkit-details-marker { display: none; }
+.stage > summary::before { content: "▸"; color: var(--muted); } .stage[open] > summary::before { content: "▾"; } .stage h2 { margin: 0; }
+.gist { font-weight: 400; color: var(--muted); } .badge { margin-left: auto; font-size: .88rem; font-weight: 500; color: var(--muted); } .stage.current .badge { color: var(--accent); font-weight: 700; }
+.stage-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px 28px; padding: 0 16px 16px; align-items: start; } .stage-body > .whole, .stage-body > :only-child { grid-column: 1 / -1; }
+@media (max-width: 760px) { .stage-body { grid-template-columns: minmax(0, 1fr); } }
 .used td, .used th { padding: 4px 6px; } .used td:first-child, .used th:first-child { padding-left: 0; } .used td:last-child, .used th:last-child { width: 84px; padding-right: 0; } .used td small { display: block; } .used td:nth-child(2) { white-space: nowrap; font-weight: 650; }
 .used input { margin: 0; min-height: 38px; padding: 5px 8px; } .used .added { display: flex; gap: 4px; } .used .added button { padding: 0; min-height: 38px; flex: 0 0 34px; }
 button.small { min-height: 36px; padding: 4px 12px; font-size: .9rem; margin-top: 10px; } .panel table + p { margin-top: 12px; }

@@ -1,7 +1,7 @@
 import {
   FLOURS, RATINGS, calculate, calibrate, defaultRecipe, targetRise, score, advise, factorValues,
   bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F,
-  plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges, doughStages, ovenInRange,
+  plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges, doughStages, ovenInRange, currentStage,
 } from './calc.js';
 
 import { BRANDS } from './brands.js';
@@ -475,7 +475,7 @@ const mixOffset = c => c.steps.find(s => s.key === 'mix').at;
 const feedTime = (c, from) => new Date(startAt ?? Date.now()).getTime() - (from === 'mix' ? mixOffset(c) * 36e5 : 0);
 const isCold = (key, r) => key === 'fridge' || (key === 'proof' && r.proof === 'cold');
 
-/** The timeline itself. head: elements above it; draw(steps) renders {key, time, title, info, cold, state, note, unset, edit}; edit(iso or null) saves a time. */
+/** The timeline itself. head: elements above it; draw(steps) renders {key, time, title, info, cold, state, note, unset, edit, pick}; edit(iso or null) saves a time, pick() runs when a point is selected. */
 function timelinePanel(head) {
   const line = h('ol', { className: 'timeline' }), printed = h('ol', { className: 'steps' });
   const pop = h('div', { className: 'pop', id: 'step-info', hidden: true });
@@ -520,7 +520,7 @@ function timelinePanel(head) {
         onpointerenter: e => { if (e.pointerType === 'mouse' && !pinned) show(btn, s); },
         onpointerleave: closeSoon,
         onfocus: () => { if (btn.matches(':focus-visible')) show(btn, s); },
-        onclick: e => { if (open === btn && pinned) return close(); show(btn, s); pinned = true; if (!e.detail) pop.querySelector('input')?.focus(); }, // detail 0: opened from the keyboard
+        onclick: e => { if (open === btn && pinned) return close(); s.pick?.(); show(btn, s); pinned = true; if (!e.detail) pop.querySelector('input')?.focus(); }, // detail 0: opened from the keyboard
       }, h('span', { className: 'dot' }), h('strong', null, s.cold && s.key === 'proof' ? 'Refrigerate' : SHORT[s.key]), h('time', null, s.unset ? 'No time yet' : clock(s.time)), s.state && h('span', { className: 'state' }, s.state));
       const next = steps[i + 1];
       return h('li', { className: [s.cold && 'cold', s.done && 'done', s.wrong && 'wrong', s.next && 'next', next && 'done' in s && !next.done && 'ahead'].filter(Boolean).join(' ') }, next && !s.unset && next.time > s.time && h('span', { className: 'wait' }, wait((next.time - s.time) / 36e5) + (s.cold ? ' chill' : '')), btn);
@@ -636,6 +636,7 @@ function bakeView(id) {
   const drawStages = () => {
     const m = asMade(b), now = calculate(m);
     for (const el of [levainNote, restNote, mixNote, waterNote]) el.replaceChildren();
+    for (const { gist } of Object.values(sections)) gist.textContent = '';
     if (now.errors.length) return;
     const L = now.levain, { autolyse, mix } = doughStages(now), warm = now.waterTempF != null ? `Use water at ${temp(now.waterTempF)}. ` : '', back = keptBack(now);
     const built = ['seed', 'feedFlour', 'feedWater'].map(k => used.weights[k] ?? p.weights[k]), build = built.some(x => x != null) ? built.reduce((x, y) => x + (y ?? 0), 0) : L.build;
@@ -644,6 +645,11 @@ function bakeView(id) {
     if (rests) restNote.append(h('strong', null, autolyse ? `Mix ${grams(autolyse.total)}, then rest ${now.autolyseMin} min.` : 'No rest needed.'), ` ${warm}${back ? 'Keep back the salt too.' : ''}`);
     else restNote.append('Skip it. Mostly-rye dough has little gluten to develop.');
     mixNote.append(h('strong', null, `Makes ${grams(mix.total)} of dough.`), ` ${rests ? '' : warm}When the levain peaks, ${!autolyse ? 'mix everything together' : `work it into the autolysed dough${back ? ', with the salt dissolved in the water you kept back' : ''}`}.${now.mixins.length ? ' Add mix-ins last.' : ''} Bulk starts now.`);
+    if (!sections.bake) return;
+    sections.levain.gist.textContent = grams(build);
+    sections.autolyse.gist.textContent = rests && autolyse ? `${grams(autolyse.total)}, rest ${now.autolyseMin} min` : 'Skip';
+    sections.mix.gist.textContent = `${grams(mix.total)} of dough`;
+    sections.bake.gist.textContent = `${ovenTemp(now.bake.ovenF)}, ${now.bake.low}–${now.bake.high} min in total`;
   };
   const drawMade = () => {
     const m = madeRecipe(b), d = calculate(m);
@@ -687,8 +693,28 @@ function bakeView(id) {
 
   const plan = timelinePanel([h('h2', null, 'Timeline'), h('span')]), planNote = h('p', { className: 'muted' }), schedule = h('div', { className: 'schedule' }, plan.panel);
   plan.panel.append(planNote);
+  // One section per group of ingredients, plus the bake. The one that's next opens by itself; choices made by hand last until the next one changes.
+  const sections = {}, chosen = new Map();
+  let timeline = null, current;
+  const stage = (key, name, ...body) => {
+    const gist = h('span', { className: 'gist' }), badge = h('span', { className: 'badge' });
+    const el = h('details', { className: 'panel stage' }, h('summary', { onclick: () => chosen.set(key, !el.open) }, h('h2', null, name), gist, badge), h('div', { className: 'stage-body' }, body));
+    sections[key] = { el, gist, badge };
+    return el;
+  };
+  const syncStages = () => {
+    const now = timeline && currentStage(timeline);
+    if (now !== current) { chosen.clear(); current = now; }
+    for (const [key, { el, badge }] of Object.entries(sections)) {
+      const step = timeline?.steps.find(s => s.key === key), typing = el.contains(document.activeElement) && document.activeElement.matches('input, select');
+      el.open = chosen.get(key) ?? (key === now || (el.open && typing));
+      el.classList.toggle('current', key === now);
+      badge.textContent = step?.logged ? `Logged ${clock(step.time)}` : key !== now ? '' : step?.next || key === 'mix' ? 'Next' : 'Now';
+    }
+  };
   const drawPlan = () => {
     const tl = bakeTimeline(b, b.predicted.cal ?? learn(state.bakes.filter(x => x !== b), r.starterId));
+    timeline = tl; syncStages();
     if (!tl) { plan.draw([]); planNote.textContent = 'This bake’s recipe can’t be calculated, so there is no timeline.'; return; }
     const m = asMade(b), before = { ...stepText(tl.plan, m), peak: ['Levain peaks', 'It should be domed, bubbly and just about to fall. Logging this teaches the calculator your levain’s speed.'] }, after = stepText(tl.live, m);
     plan.draw(tl.steps.map(s => {
@@ -696,6 +722,7 @@ function bakeView(id) {
       return { ...s, title, info, unset: tl.unanchored, cold: isCold(s.key, r), note: s.logged ? 'Logged' : 'Estimated',
         wrong: tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]),
         state: tl.unanchored ? '' : tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]) ? 'Check time' : s.logged ? 'Logged' : s.next ? 'Next' : s.done ? '' : 'Estimated',
+        pick: sections[s.key] && (() => { chosen.set(s.key, true); syncStages(); }),
         edit: v => { b.times[field] = v; change(); } };
     }));
     planNote.replaceChildren(...(tl.outOfOrder ? orderNote(tl) : [note(tl)]));
@@ -741,17 +768,28 @@ function bakeView(id) {
         : [h('p', { className: 'muted' }, 'Choose how proofed the crumb looks to get a suggestion.')]),
       ...drawUpdate());
   };
-  drawResult();
   const title = h('h1', null, bakeName(b));
   const photos = h('div', { className: 'photos' });
   const drawPhotos = () => photos.replaceChildren(...b.photos.map((p, i) => h('figure', null,
     h('a', { href: `api/photos/${p}`, target: '_blank' }, h('img', { src: `api/photos/${p}`, alt: `${bakeName(b)}, photo ${i + 1}`, loading: 'lazy' })),
     h('button', { type: 'button', className: 'danger', onclick: attempt(async () => { if (!confirm('Delete this photo?')) return; await api('DELETE', `photos/${p}`); b.photos = b.photos.filter(x => x !== p); drawPhotos(); }) }, 'Delete'))));
   drawPhotos();
-  const stage = (name, rows, text, ...more) => h('section', { className: 'panel' }, h('h2', null, name),
-    rows.children.length > 0 && h('table', { className: 'used' }, h('thead', null, h('tr', null, h('th', null, 'Ingredient'), h('th', null, 'Plan'), h('th', null, 'Used (g)'))), rows), text, more);
+  const ingredients = rows => rows.children.length > 0 && h('table', { className: 'used' }, h('thead', null, h('tr', null, h('th', null, 'Ingredient'), h('th', null, 'Plan'), h('th', null, 'Used (g)'))), rows);
   const flourBox = h('details', null, h('summary', null, 'Change or add flours'), flourEdit,
     h('button', { type: 'button', className: 'small', onclick: () => { used.flours.push({ type: 'ww', protein: FLOURS.ww.protein, weight: null }); drawUsed(); } }, 'Add flour'));
+  const stages = h('div', { className: 'stages' },
+    stage('levain', '1. Levain', ingredients(levainRows), h('div', null, levainNote)),
+    stage('autolyse', '2. Autolyse', ingredients(restRows), h('div', null, restNote, rests && flourBox)),
+    stage('mix', '3. Dough mix', ingredients(mixRows), h('div', null, mixNote, !rests && flourBox, h('button', { type: 'button', className: 'small', onclick: () => { used.mixins.push({ name: '', weight: null }); drawUsed(); mixRows.lastChild.querySelector('input').focus(); } }, 'Add mix-in'))),
+    stage('bake', '4. Bake', h('div', { className: 'whole' },
+      h('div', { className: 'fields' }, ovenField,
+        select('Baked', oven, 'vessel', { covered: 'In a covered pot', open: 'On a stone with steam' }, ovenChange),
+        select('Oven', oven, 'type', { still: 'Conventional', fan: 'Convection (fan)' }, ovenChange, 'These change this bake only, not your recipe'),
+        field('Actual total bake time', b.actual, 'bakeMin', { unit: 'min', onchange: change }),
+        field('Inside the loaf', b.actual, 'internalF', { unit: 'temp', onchange: change }),
+        field('Baked weight', b.actual, 'bakedWeight', { unit: 'g per loaf', onchange: change })),
+      h('p', null), baking, whyBox)));
+  drawResult();
 
   return [
     h('div', { className: 'top' }, h('div', null, h('a', { href: '#/bakes' }, 'All bakes'), title, saved),
@@ -763,19 +801,8 @@ function bakeView(id) {
       field('Bake name', b, 'name', { type: 'text', placeholder: r.name || 'Untitled recipe', hint: recipeName(b) ? `Recipe: ${recipeName(b)}. Leave blank to use its name.` : null, onchange: () => { title.textContent = bakeName(b); change(); } }),
       field('Bake date', b, 'date', { type: 'date', required: true, onchange: v => { if (!v) b.date = localInput(Date.now()).slice(0, 10); change(); } }))),
     schedule,
-    h('p', { className: 'muted' }, 'Enter what the scale said under Used. Anything left blank counts as planned.'), usedError,
-    h('div', { className: 'stages' },
-      stage('1. Levain', levainRows, levainNote),
-      stage('2. Autolyse', restRows, restNote, rests && flourBox),
-      stage('3. Dough mix', mixRows, mixNote, !rests && flourBox, h('button', { type: 'button', className: 'small', onclick: () => { used.mixins.push({ name: '', weight: null }); drawUsed(); mixRows.lastChild.querySelector('input').focus(); } }, 'Add mix-in')),
-      h('section', { className: 'panel stage-bake' }, h('h2', null, '4. Bake'),
-        h('div', { className: 'fields' }, ovenField,
-          select('Baked', oven, 'vessel', { covered: 'In a covered pot', open: 'On a stone with steam' }, ovenChange),
-          select('Oven', oven, 'type', { still: 'Conventional', fan: 'Convection (fan)' }, ovenChange, 'These change this bake only, not your recipe'),
-          field('Actual total bake time', b.actual, 'bakeMin', { unit: 'min', onchange: change }),
-          field('Inside the loaf', b.actual, 'internalF', { unit: 'temp', onchange: change }),
-          field('Baked weight', b.actual, 'bakedWeight', { unit: 'g per loaf', onchange: change })),
-        h('p', null), baking, whyBox)),
+    h('p', { className: 'muted' }, 'The next step’s section opens by itself. Select any section, or its point on the timeline, to open it. Under Used, anything left blank counts as planned.'), usedError,
+    stages,
     h('div', { className: 'split' },
       h('div', null,
         h('section', { className: 'panel' }, h('h2', null, 'Measurements'),

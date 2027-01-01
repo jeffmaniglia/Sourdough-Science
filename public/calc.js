@@ -660,6 +660,22 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
   return { steps, plan, live, measured: useMeasured && measured !== plan.tempF ? measured : null, outOfOrder, fix, unanchored };
 }
 
+/**
+ * The group of ingredients (or the bake) someone following this timeline needs now: 'levain', 'autolyse', 'mix', 'bake' or null.
+ * It follows the timeline's next step, except where that would hide something still in use.
+ */
+export function currentStage(tl, now = Date.now()) {
+  const step = k => tl.steps.find(s => s.key === k), rest = step('autolyse'), bake = step('bake'), next = tl.steps.find(s => s.next)?.key;
+  // Logged as it goes into the oven, so the times are needed for a while yet.
+  if (bake.logged) return now >= bake.time && now - bake.time < 2 * 36e5 ? 'bake' : null;
+  if (next === 'peak' || next === 'mix') {
+    // An autolyse nobody logged passes on its own when it's due to start; keep it up until the rest is over.
+    const resting = rest && !rest.logged && (!rest.done || now < rest.time + tl.plan.autolyseMin * 6e4);
+    return resting ? 'autolyse' : 'mix';
+  }
+  return ['levain', 'autolyse', 'bake'].includes(next) ? next : null;
+}
+
 export const RATINGS = { crumb: 'Crumb', spring: 'Oven spring', crust: 'Crust', flavor: 'Flavor' };
 export function score(b) {
   const v = Object.keys(RATINGS).map(k => b.ratings?.[k]).filter(Boolean);

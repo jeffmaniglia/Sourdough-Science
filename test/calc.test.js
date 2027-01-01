@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages } from '../public/calc.js';
+import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages, currentStage } from '../public/calc.js';
 import { BRANDS } from '../public/brands.js';
 
 const near = (a, b, tol = 0.01) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`);
@@ -84,6 +84,24 @@ test('a bake’s own oven settings change its bake time and not its recipe', () 
   const p = toWeights(plan), bad = { flours: p.flours.map(f => ({ ...f, weight: 0 })), mixins: [], weights: blankWeights() };
   assert.equal(k({ used: bad, actual: { ovenF: 500 } }).ovenF, 500);
   assert.equal(JSON.stringify(plan), before); assert.deepEqual(recipeChanges(plan, asMade({ recipe: plan, actual: { ovenF: 500 }, oven: { vessel: 'open' } })), []);
+});
+
+test('the section that opens follows the next step that isn’t logged', () => {
+  const t0 = Date.parse('2026-12-31T08:00:00Z'), H = 36e5, iso = h => new Date(t0 + h * H).toISOString();
+  const at = (times, h, r = {}) => { const b = { recipe: recipe(r), date: '2026-12-31', planStart: iso(0), times: Object.fromEntries(Object.entries(times).map(([k, v]) => [k, iso(v)])), actual: {} }; return currentStage(bakeTimeline(b, undefined, t0 + h * H), t0 + h * H); };
+  assert.equal(at({}, 0), 'levain');
+  assert.equal(at({}, 30), 'levain'); // late, but still not logged
+  assert.equal(at({ fed: 0 }, 1), 'autolyse');
+  assert.equal(at({ fed: 0 }, 7.3), 'autolyse'); // due to have started, so it may be resting
+  assert.equal(at({ fed: 0 }, 9), 'mix');
+  assert.equal(at({ fed: 0, autolyse: 6 }, 6.1), 'mix'); // without waiting for the peak to be logged
+  assert.equal(at({ fed: 0, autolyse: 6, peaked: 7 }, 7), 'mix');
+  assert.equal(at({ fed: 0, mixed: 8 }, 8.01), null); // kneading and bulk have no ingredients
+  assert.equal(at({ mixed: 8, bulkEnd: 16 }, 16), null);
+  assert.equal(at({ mixed: 8, bulkEnd: 16, proof: 17 }, 18), 'bake');
+  assert.equal(at({ mixed: 8, proof: 17, baked: 31 }, 31.5), 'bake'); // in the oven
+  assert.equal(at({ mixed: 8, proof: 17, baked: 31 }, 40), null);
+  assert.equal(at({ fed: 0 }, 1, { flours: [{ type: 'rye', pct: 100, protein: 9 }] }), 'mix');
 });
 
 test('boiling point and doneness fall with altitude', () => {

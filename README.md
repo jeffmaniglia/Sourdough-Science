@@ -74,7 +74,7 @@ npm test
 
 ## Putting the dough together
 
-Ingredients are grouped by stage: the levain, the autolyse, then the dough mix, each with exact weights. On a bake's page, each ingredient's planned amount sits next to a box for what you really used. Leave a box blank if you followed the plan.
+Ingredients are grouped by stage: the levain, the autolyse, then the dough mix, each with exact weights. On a bake's page, each ingredient's planned amount sits next to a box for what you really used. Leave a box blank if you followed the plan. The section for the next step on the timeline opens by itself, and the rest stay minimized until you select them.
 
 ## Altitude and oven
 
