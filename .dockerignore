@@ -3,6 +3,7 @@
 !package-lock.json
 !server.js
 !accounts.js
+!sharing.js
 !manage.js
 !docker-entrypoint.sh
 !public
