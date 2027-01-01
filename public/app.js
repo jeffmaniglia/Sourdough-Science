@@ -489,7 +489,7 @@ const mixOffset = c => c.steps.find(s => s.key === 'mix').at;
 const feedTime = (c, from) => new Date(startAt ?? Date.now()).getTime() - (from === 'mix' ? mixOffset(c) * 36e5 : 0);
 const isCold = (key, r) => key === 'fridge' || (key === 'proof' && r.proof === 'cold');
 
-/** The timeline itself. head: elements above it; draw(steps) renders {key, time, title, info, cold, state, note, unset, edit, pick}; edit(iso or null) saves a time, pick() runs when a point is selected. */
+/** The timeline itself. head: elements above it; draw(steps) renders {key, time, title, info, cold, state, note, unset, brief, edit, pick}; edit(iso or null) saves a time, pick() runs when a point is selected, brief leaves info out of the popup. */
 function timelinePanel(head) {
   const line = h('ol', { className: 'timeline' }), printed = h('ol', { className: 'steps' });
   const pop = h('div', { className: 'pop', id: 'step-info', hidden: true });
@@ -501,7 +501,7 @@ function timelinePanel(head) {
     if (open !== btn) close();
     clearTimeout(timer); open = btn;
     btn.setAttribute('aria-expanded', 'true'); btn.setAttribute('aria-describedby', pop.id);
-    pop.replaceChildren(...[h('strong', null, step.title), !step.unset && h('time', null, [step.note, clock(step.time)].filter(Boolean).join(' ')), h('p', null, step.info), step.edit && editor(btn, step)].filter(Boolean));
+    pop.replaceChildren(...[h('strong', null, step.title), !step.unset && h('time', null, [step.note, clock(step.time)].filter(Boolean).join(' ')), !step.brief && h('p', null, step.info), step.edit && editor(btn, step)].filter(Boolean));
     openPop = { panel, close };
     pop.hidden = false;
     // Sit under the point, but stay inside the panel; the arrow still marks the point.
@@ -599,7 +599,10 @@ function bakesView() {
   ];
 }
 
-let flushBake = async () => {}, refreshBake = () => {}, refreshMenus = () => {};
+let flushBake = async () => {}, refreshBake = () => {}, refreshMenus = () => {}, deselect = () => {};
+// After the click rather than on press, so nothing moves from under the pointer.
+addEventListener('click', e => deselect(e));
+addEventListener('keydown', e => { if (e.key === 'Escape') deselect(e); });
 async function shrink(file) {
   const img = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => { throw new Error('This browser can’t open that image type. Try a JPEG or PNG.'); });
   const k = Math.min(1, 1600 / Math.max(img.width, img.height));
@@ -732,24 +735,43 @@ function bakeView(id) {
 
   const plan = timelinePanel([h('h2', null, 'Timeline'), h('span')]), planNote = h('p', { className: 'muted' }), schedule = h('div', { className: 'schedule' }, plan.panel);
   plan.panel.append(planNote);
-  // One section per group of ingredients, plus the bake. The one that's next opens by itself; choices made by hand last until the next one changes.
+  // One section per group of ingredients, plus the bake. The one that's next opens by itself, unless another point on the timeline is selected.
+  // chosen: sections opened (true) or closed (false) by their heading. selected: the section of the selected point, or the point's own key if it has none.
   const sections = {}, chosen = new Map();
-  let timeline = null, current;
+  let timeline = null, current, selected = null, justSelected = false;
   const stage = (key, name, ...body) => {
     const gist = h('span', { className: 'gist' }), badge = h('span', { className: 'badge' });
-    const el = h('details', { className: 'panel stage' }, h('summary', { onclick: () => chosen.set(key, !el.open) }, h('h2', null, name), gist, badge), h('div', { className: 'stage-body' }, body));
+    const el = h('details', { className: 'panel stage' }, h('summary', { onclick: e => { e.preventDefault(); chosen.set(key, !el.open); if (selected === key) selected = null; syncStages(); } }, h('h2', null, name), gist, badge), h('div', { className: 'stage-body' }, body));
     sections[key] = { el, gist, badge };
     return el;
   };
   const syncStages = () => {
     const now = timeline && currentStage(timeline);
-    if (now !== current) { chosen.clear(); current = now; }
+    if (now !== current) {
+      // Sections opened by their heading stay open as the bake moves on; one opened from the timeline does not.
+      if (selected) chosen.delete(selected);
+      for (const [key, open] of chosen) if (!open) chosen.delete(key);
+      selected = null; current = now;
+    }
     for (const [key, { el, badge }] of Object.entries(sections)) {
       const step = timeline?.steps.find(s => s.key === (key === 'folds' ? 'foldsEnd' : key)), typing = el.contains(document.activeElement) && document.activeElement.matches('input, select');
-      el.open = chosen.get(key) ?? (key === now || (el.open && typing));
+      el.open = key === selected || (chosen.get(key) ?? ((key === now && !selected) || (el.open && typing)));
       el.classList.toggle('current', key === now);
       badge.textContent = step?.logged ? `Logged ${clock(step.time)}` : key !== now ? '' : step?.next || key === 'mix' || timeline.steps.some(s => s.next && s.key === key) ? 'Next' : 'Now';
     }
+  };
+  // Selecting a point opens its section and minimizes the next step's. Clicking anywhere else, apart from in that section,
+  // minimizes it, even if its heading had opened it, and the next step's opens again, even if its heading had closed it.
+  const selectPoint = key => {
+    chosen.delete(selected); selected = key; justSelected = true;
+    if (chosen.get(current) === false) chosen.delete(current);
+    syncStages();
+  };
+  deselect = e => {
+    if (justSelected) { justSelected = false; return; }
+    const path = e.composedPath(), pop = path.find(x => x.id === 'step-info');
+    if (!selected || path.includes(sections[selected]?.el) || (pop && !pop.hidden)) return;
+    chosen.delete(selected); selected = null; syncStages();
   };
   // Folding for this bake only, and the time it finished.
   const folding = (({ count, everyMin }) => ({ count, everyMin }))(foldPlan(asMade(b))), foldNote = h('div'), setLastFold = v => { b.times.foldsEnd = v; change(); };
@@ -762,7 +784,7 @@ function bakeView(id) {
     if (document.activeElement !== lastFold) lastFold.value = b.times.foldsEnd ? localInput(b.times.foldsEnd) : '';
     if (!f?.count) return foldNote.replaceChildren(f ? h('p', null, 'No folds for this bake. Leave the dough alone until the end of bulk.') : '');
     const end = step('foldsEnd').time, start = f.count > 1 ? step('folds').time : end, hm = t => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-    foldNote.replaceChildren(...[h('p', null, h('strong', null, f.count > 1 ? `${f.count} sets in the first ${dur(f.endH)} of bulk.` : `One set, ${dur(f.endH)} into bulk.`), ' Then leave the dough alone.'),
+    foldNote.replaceChildren(...[h('p', null, h('strong', null, f.count > 1 ? `${f.count} sets in the first ${dur(f.endH)} of bulk.` : `One set, ${dur(f.endH)} into bulk.`), ' For each, stretch every side of the dough up and fold it over the middle. Then leave the dough alone.'),
       !timeline.unanchored && h('ol', { className: 'fold-times' }, Array.from({ length: f.count }, (_, i) => h('li', null, h('span', null, `Set ${i + 1}`), h('time', null, hm(f.count > 1 ? start + (end - start) * i / (f.count - 1) : end))))),
       !timeline.live.folds.fits && h('p', { className: 'warn' }, 'These folds would run past the end of bulk. Use fewer sets, or do them closer together.')].filter(Boolean));
   };
@@ -776,7 +798,8 @@ function bakeView(id) {
       return { ...s, label: s.key === 'mix' ? mixTitle(tl.plan) : null, title, info, unset: tl.unanchored, cold: isCold(s.key, r), note: s.logged ? 'Logged' : 'Estimated',
         wrong: tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]),
         state: tl.unanchored ? '' : tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]) ? 'Check time' : s.logged ? 'Logged' : s.next ? 'Next' : s.done ? '' : 'Estimated',
-        pick: sections[s.key === 'foldsEnd' ? 'folds' : s.key] && (() => { chosen.set(s.key === 'foldsEnd' ? 'folds' : s.key, true); syncStages(); }),
+        brief: Boolean(sections[s.key]), // its section has the details; the last fold shares one, so it keeps its own
+        pick: () => selectPoint(s.key === 'foldsEnd' ? 'folds' : s.key),
         edit: v => { b.times[field] = v; if (s.key === 'mix') delete b.times.knead; change(); } };
     }));
     planNote.replaceChildren(...(tl.outOfOrder ? orderNote(tl) : [note(tl)]));
@@ -804,7 +827,8 @@ function bakeView(id) {
     ovenField.querySelector('input').placeholder = ovenTemp(suggested.ovenF).replace(/\D+$/, '');
     const moved = plan && (k.low !== plan.low || k.high !== plan.high || k.ovenF !== plan.ovenF || k.vessel !== plan.vessel || k.convection !== plan.convection);
     baking.replaceChildren(...[set != null && !ovenInRange(set) && h('p', { className: 'error' }, `Enter an oven setting between ${ovenTemp(300)} and ${ovenTemp(1000)}. Until then, this uses the suggested setting.`),
-      moved && h('p', { className: 'muted' }, `Changed for this bake. The recipe’s plan was ${ovenTemp(plan.ovenF)} for ${plan.low}–${plan.high} min in total.`), bakeNumbers(now)].filter(Boolean));
+      moved && h('p', { className: 'muted' }, `Changed for this bake. The recipe’s plan was ${ovenTemp(plan.ovenF)} for ${plan.low}–${plan.high} min in total.`), bakeNumbers(now),
+      h('p', null, `Preheat the oven with the ${k.vessel === 'covered' ? 'pot' : 'stone'} inside. The loaf is done when it’s deep brown and ${inside(k)} in the middle.`)].filter(Boolean));
     why.replaceChildren(...bakeNotes(now), h('p', { className: 'muted' }, 'Bake times are estimates for one loaf. Start checking 5 min early.'));
   };
   const ovenChange = () => { b.oven = { vessel: oven.vessel, convection: oven.type === 'fan' }; change(); };
@@ -1203,7 +1227,7 @@ function backupView() {
 // --- Routing ----------------------------------------------------------------
 function render() {
   const [, page = '', id, extra] = location.hash.split('/');
-  refreshMenus = () => {};
+  refreshMenus = deselect = () => {};
   const views = { '': calculatorView, recipes: recipesView, bakes: () => id ? bakeView(id) : bakesView(), starters: () => extra === 'calendar' ? feedingCalendarView(id) : id ? starterView(id) : startersView(), flours: () => id ? flourView(id, decodeURIComponent(extra ?? '')) : floursView(), insights: insightsView, backup: backupView, account: accountView };
   main.replaceChildren(...(views[page] ?? calculatorView)().filter(Boolean));
   for (const a of document.querySelectorAll('nav a')) { if (a.hash.split('/')[1] === page) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); }
