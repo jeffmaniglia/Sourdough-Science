@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues } from '../public/calc.js';
+import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages } from '../public/calc.js';
 import { BRANDS } from '../public/brands.js';
 
 const near = (a, b, tol = 0.01) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`);
@@ -55,6 +55,35 @@ test('water is held back only when salt goes in with the levain', () => {
   const a = calculate(recipe()), m = calculate(recipe({ saltAt: 'mix' }));
   assert.equal(a.reserve, 0); near(m.reserve, m.water * 0.05); near(a.water, m.water);
   assert.equal(calculate(recipe({ saltAt: undefined })).reserve, 0);
+});
+
+test('each stage lists exactly what goes in, and the mix adds up to the whole dough', () => {
+  const keys = s => s.items.map(x => x.key), mixins = [{ name: 'Seeds', pct: 10 }];
+  for (const saltAt of ['autolyse', 'mix']) {
+    const c = calculate(recipe({ saltAt, mixins })), { autolyse, mix } = doughStages(c);
+    near(mix.total, c.doughWeight); near(autolyse.items.find(x => x.key === 'water').weight, c.water - c.reserve);
+    assert.deepEqual(keys(autolyse), ['flour', 'flour', 'water', ...(saltAt === 'mix' ? [] : ['salt'])]);
+    assert.deepEqual(keys(mix), ['autolyse', 'levain', ...(saltAt === 'mix' ? ['water', 'salt'] : []), 'mixin']);
+  }
+  const c = calculate(recipe({ saltAt: 'mix', flours: [{ type: 'rye', pct: 100, protein: 9 }] })), rye = doughStages(c);
+  assert.equal(rye.autolyse, null); near(rye.mix.total, c.doughWeight); assert.deepEqual(keys(rye.mix), ['flour', 'water', 'levain', 'salt']);
+  assert.ok(!keys(doughStages(calculate(recipe({ salt: 0 }))).autolyse).includes('salt'));
+});
+
+test('a bake’s own oven settings change its bake time and not its recipe', () => {
+  const plan = recipe({ altitudeFt: 5000, convection: false }), before = JSON.stringify(plan), k = o => calculate(asMade({ recipe: plan, ...o })).bake, base = k({});
+  const same = k({ actual: { ovenF: base.ovenF } }); near(same.minutes, base.minutes); assert.equal(same.ovenF, base.ovenF);
+  assert.ok(k({ actual: { ovenF: 500 } }).minutes < base.minutes && k({ actual: { ovenF: 425 } }).minutes > base.minutes);
+  assert.equal(k({ actual: { ovenF: 425 } }).ovenF, 425);
+  // The fan bakes faster at the same setting; left to the suggestion, the setting drops instead.
+  assert.ok(k({ actual: { ovenF: 450 }, oven: { convection: true } }).minutes < k({ actual: { ovenF: 450 } }).minutes);
+  const fan = k({ oven: { convection: true } }); assert.equal(fan.ovenF, base.ovenF - 25); near(fan.minutes, base.minutes);
+  assert.ok(k({ oven: { vessel: 'open' } }).firstStage < base.firstStage);
+  for (const ovenF of [45, 5000, null]) assert.deepEqual(k({ actual: { ovenF } }), base); // still being typed
+  // Kept while the amounts entered can't be right.
+  const p = toWeights(plan), bad = { flours: p.flours.map(f => ({ ...f, weight: 0 })), mixins: [], weights: blankWeights() };
+  assert.equal(k({ used: bad, actual: { ovenF: 500 } }).ovenF, 500);
+  assert.equal(JSON.stringify(plan), before); assert.deepEqual(recipeChanges(plan, asMade({ recipe: plan, actual: { ovenF: 500 }, oven: { vessel: 'open' } })), []);
 });
 
 test('boiling point and doneness fall with altitude', () => {

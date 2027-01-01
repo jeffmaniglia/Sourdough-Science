@@ -1,7 +1,7 @@
 import {
   FLOURS, RATINGS, calculate, calibrate, defaultRecipe, targetRise, score, advise, factorValues,
   bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F,
-  plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges,
+  plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges, doughStages, ovenInRange,
 } from './calc.js';
 
 import { BRANDS } from './brands.js';
@@ -370,7 +370,7 @@ function bakeText(k) {
   return k.convection ? `Preheat to ${ovenTemp(k.stillF)}. Bake ${k.firstStage} min with steam and the fan off, then ${rest} with the fan on at ${ovenTemp(k.ovenF)}. ${done}`
     : `Preheat to ${ovenTemp(k.ovenF)}. Bake ${k.firstStage} min with steam, then ${rest} without. ${done}`;
 }
-function bakePanel(c) {
+function bakeDetails(c) {
   const k = c.bake, open = k.vessel !== 'covered', notes = [];
   if (k.altitudeFt >= 1000) {
     notes.push(`At ${height(k.altitudeFt)} water boils at ${temp(k.boilF)}, so the middle of the loaf can’t get much hotter than that. Don’t wait for the sea-level 205–210°F (96–99°C).`);
@@ -378,14 +378,14 @@ function bakePanel(c) {
     notes.push('Thinner air also lets dough rise faster, and the bulk time allows for that. Flour is often drier up high, so you may want a little more water.');
   }
   if (k.convection) notes.push(open ? 'Keep the fan off while there’s steam. Moving air carries it away and sets the crust too soon.' : 'The fan setting is 25°F (14°C) lower than a conventional oven. Inside a covered pot the fan makes little difference until the lid comes off.');
-  return h('section', { className: 'panel' }, h('h2', null, 'Baking'),
+  return [
     h('div', { className: 'predict' },
       h('div', null, h('span', null, open && k.convection ? 'Oven, fan off then on' : 'Set the oven to'), h('b', null, open && k.convection ? `${ovenTemp(k.stillF)}, ${ovenTemp(k.ovenF)}` : ovenTemp(k.ovenF))),
       h('div', null, h('span', null, 'Bake for'), h('b', null, `${k.low}–${k.high} min`)),
       h('div', null, h('span', null, open ? 'Steam for' : 'Lid off after'), h('b', null, `${k.firstStage} min`)),
       h('div', null, h('span', null, 'Take out at'), h('b', null, `${inside(k)} inside`))),
-    notes.map(n => h('p', { className: 'muted' }, n)),
-    h('small', null, 'Bake time is an estimate for one loaf. Start checking 5 min early, and log what worked.'));
+    ...notes.map(n => h('p', { className: 'muted' }, n)),
+    h('small', null, 'Bake time is an estimate for one loaf. Start checking 5 min early, and log what worked.')];
 }
 
 const KNEAD = { hand: 'By hand', mixer: 'In a stand mixer' };
@@ -395,12 +395,37 @@ function kneadText(r) {
   return wet ? `This dough is too wet to knead on a dry counter. Slap and fold it, or scoop and stretch it in the bowl, for 5–10 min until it’s smooth and holds together. ${cover}`
     : `Knead for 5–10 min, until it’s smooth and stretches without tearing easily. ${cover}`;
 }
+const listed = items => items.map(x => `${grams(x.weight)} ${x.key === 'flour' || x.key === 'mixin' ? x.name : x.name.toLowerCase()}`).join(', ').replace(/, ([^,]*)$/, ' and $1');
+const keptBack = c => c.autolyseMin > 0 && c.reserve > 0;
+/** One panel for each group of ingredients, in the order they're put together. */
+function stagePanels(c, r) {
+  const { autolyse, mix } = doughStages(c), L = c.levain, built = L.recorded, fed = r.levain.ratio > 0;
+  const table = (items, label, total) => h('table', null, h('tbody', null, items.filter(x => x.weight > 0).map(x => h('tr', null, h('td', null, x.name), h('td', { className: 'big' }, grams(x.weight)))),
+    h('tr', { className: 'total' }, h('td', null, label), h('td', { className: 'big' }, grams(total)))));
+  const water = c.waterTempF != null && h('p', null, h('strong', null, `Use water at ${temp(c.waterTempF)}`), ` to reach ${temp(r.advanced.targetDoughTempF)} dough.`);
+  const mixins = mix.items.some(x => x.key === 'mixin');
+  return [
+    h('section', { className: 'panel' }, h('h2', null, built ? '1. Levain you built' : '1. Levain'),
+      table([{ name: 'Ripe starter', weight: L.seed }, { name: L.flourName, weight: L.feedFlour }, { name: 'Water', weight: L.feedWater }], 'Makes', L.build),
+      h('p', null, fed ? `Mix, then keep at ${temp(c.tempF)} until it peaks, in about ${range(c.peak)}. ` : 'Use it at its peak. ', h('strong', null, `${grams(L.weight)} goes into the dough.`)),
+      h('small', null, built ? `${num(L.hydration, 0)}% hydration, ${num(r.levain.ratio, 2)} parts flour per part starter. Assumes your starter is kept at 100% hydration.`
+        : `${r.mode === 'weights' ? `You didn’t enter a levain build, so this assumes ${num(L.hydration, 0)}% hydration and ${num(r.levain.ratio, 2)} parts flour per part starter. ` : ''}Includes 10% extra for what sticks to the jar. Assumes your starter is kept at 100% hydration.`)),
+    h('section', { className: 'panel' }, h('h2', null, '2. Autolyse'), autolyse ? [
+      table(autolyse.items, 'Autolysed dough', autolyse.total), water,
+      h('p', null, `Mix until no dry flour is left, then cover and rest ${c.autolyseMin} min. Time it to finish as the levain peaks.`),
+      h('p', null, h('strong', null, 'Leave out for now: '), `${listed(mix.items.filter(x => x.key !== 'autolyse').map(x => x.key === 'water' ? { ...x, name: 'water' } : x))}.`)]
+      : h('p', null, 'Skip it. Mostly-rye dough has little gluten to develop, so everything goes into the dough mix.')),
+    h('section', { className: 'panel' }, h('h2', null, '3. Dough mix'),
+      table(mix.items, 'Total dough', mix.total), !autolyse && water,
+      h('p', null, autolyse ? `When the levain peaks, work it into the autolysed dough${keptBack(c) ? ', with the salt dissolved in the water you kept back' : ''}.` : 'When the levain peaks, mix everything together.',
+        mixins && autolyse && ' Work in the mix-ins last.', ' Count bulk time from now.')),
+  ];
+}
 const stepText = (c, r) => ({
-  levain: r.levain.ratio === 0 ? ['Get your starter to its peak', `You need ${grams(c.levain.weight)}.`] : ['Feed the levain', `Mix ${grams(c.levain.seed)} starter, ${grams(c.levain.feedFlour)} flour and ${grams(c.levain.feedWater)} water. Keep at ${temp(c.tempF)}.`],
-  autolyse: ['Start the autolyse', r.saltAt === 'mix' ? `Mix the flour with ${grams(c.water - c.reserve)} water. Keep back ${grams(c.reserve)} water and the salt. Rest ${c.autolyseMin} min.`
-    : `Mix the flour, ${grams(c.water)} water and ${grams(c.salt)} salt. Rest ${c.autolyseMin} min.`],
-  mix: ['Mix the dough', c.autolyseMin ? `When the levain peaks, work ${grams(c.levain.weight)} of it into the dough${r.saltAt === 'mix' ? `, with ${grams(c.salt)} salt dissolved in the ${grams(c.reserve)} water you kept back` : ''}. Count bulk time from now.`
-    : `When the levain peaks, mix ${grams(c.levain.weight)} of it with the flour, ${grams(c.water)} water and ${grams(c.salt)} salt. Count bulk time from now.`],
+  levain: r.levain.ratio === 0 ? ['Get your starter to its peak', `You need ${grams(c.levain.weight)}.`] : ['Feed the levain', `Mix ${grams(c.levain.seed)} starter, ${grams(c.levain.feedFlour)} ${c.levain.flourName} and ${grams(c.levain.feedWater)} water. Keep at ${temp(c.tempF)}.`],
+  autolyse: ['Start the autolyse', c.autolyseMin ? `Mix ${listed(doughStages(c).autolyse.items)}. ${keptBack(c) ? `Keep back ${grams(c.reserve)} water and the salt. ` : ''}Rest ${c.autolyseMin} min.` : ''],
+  mix: ['Mix the dough', c.autolyseMin ? `When the levain peaks, work ${grams(c.levain.weight)} of it into the dough${keptBack(c) ? `, with ${grams(c.salt)} salt dissolved in the ${grams(c.reserve)} water you kept back` : ''}.${c.mixins.length ? ` Then work in ${listed(c.mixins.map(m => ({ key: 'mixin', name: m.name || 'mix-in', weight: m.weight })))}.` : ''} Count bulk time from now.`
+    : `When the levain peaks, mix ${listed(doughStages(c).mix.items)}. Count bulk time from now.`],
   knead: ['Knead the dough', kneadText(r)],
   folds: ['Stretch and fold', 'Every 30 min, 3 or 4 sets. Then leave the dough alone.'],
   fridge: ['Put the dough in the fridge', `At about ${c.fridgeRise}% rise. It keeps rising for about 4 h as it cools, to around ${c.rise}%. Leave it ${num(c.fridgeHours)} h.`],
@@ -416,18 +441,13 @@ function resultPanels(r) {
   const learned = [k.bulkN && `bulk time from ${k.bulkN} logged ${k.bulkN === 1 ? 'bake' : 'bakes'}`, k.levainN && `levain time from ${k.levainN}`].filter(Boolean);
   return [
     ...c.warnings.map(w => h('p', { className: 'warn' }, w)),
-    h('section', { className: 'panel' }, h('h2', null, `Dough: ${r.loaves} × ${grams(c.loafDough)}`),
-      h('table', null, h('thead', null, h('tr', null, h('th', null, 'Ingredient'), h('th', null, 'Of all flour'), h('th', null, 'Weigh'))),
+    ...stagePanels(c, r),
+    h('section', { className: 'panel' }, h('h2', null, `Whole dough: ${r.loaves} × ${grams(c.loafDough)}`),
+      h('table', null, h('thead', null, h('tr', null, h('th', null, 'Ingredient'), h('th', null, 'Of all flour'), h('th', null, 'Total'))),
         h('tbody', null, c.flours.map(f => row(f.name, f.weight, f.weight / c.totalFlour * 100)), row('Water', c.water, c.water / c.totalFlour * 100),
           row('Levain', c.levain.weight, c.levain.weight / c.totalFlour * 100), row('Salt', c.salt, r.salt), c.mixins.map(m => row(m.name || 'Mix-in', m.weight, m.pct)),
           h('tr', { className: 'total' }, h('td', null, 'Total dough'), h('td'), h('td', { className: 'big' }, grams(c.doughWeight))))),
-      c.waterTempF != null && h('p', null, h('strong', null, `Use water at ${temp(c.waterTempF)}`), ` to reach ${temp(r.advanced.targetDoughTempF)} dough.`),
       h('p', { className: 'muted' }, `With the levain counted: ${num(r.hydration)}% hydration, ${num(c.protein)}% protein, ${num(c.whole, 0)}% whole grain, ${num(c.prefermentedPct)}% of flour prefermented. This flour is comfortable at about ${c.comfortableHydration.join('–')}% hydration.`)),
-    h('section', { className: 'panel' }, h('h2', null, c.levain.recorded ? 'Levain you built' : 'Levain build'),
-      h('table', null, h('tbody', null, row('Ripe starter', c.levain.seed), row(c.levain.flourName, c.levain.feedFlour), row('Water', c.levain.feedWater),
-        h('tr', { className: 'total' }, h('td', null, 'Makes'), h('td'), h('td', { className: 'big' }, grams(c.levain.build))))),
-      h('small', null, c.levain.recorded ? `${num(c.levain.hydration, 0)}% hydration, ${num(r.levain.ratio, 2)} parts flour per part starter. Assumes your starter is kept at 100% hydration.`
-        : `${r.mode === 'weights' ? `You didn’t enter a levain build, so this assumes ${num(c.levain.hydration, 0)}% hydration and ${num(r.levain.ratio, 2)} parts flour per part starter. ` : ''}Includes 10% extra for what sticks to the jar. Assumes your starter is kept at 100% hydration.`)),
     h('section', { className: 'panel' }, h('h2', null, `Timing at ${temp(c.tempF)}`),
       h('div', { className: 'predict' },
         h('div', null, h('span', null, 'Levain peaks in'), h('b', null, range(c.peak))),
@@ -435,7 +455,7 @@ function resultPanels(r) {
         h('div', null, h('span', null, c.fridgeRise == null ? 'Bulk ferment' : 'Bulk before the fridge'), h('b', null, range(c.bulk))),
         h('div', null, h('span', null, c.fridgeRise == null ? 'End bulk at' : 'Refrigerate at'), h('b', null, `${c.fridgeRise ?? c.rise}% rise`))),
       h('p', { className: 'muted' }, learned.length ? `Adjusted to your starter: ${learned.join(', ')}.` : 'Based on published tests. Log your bakes and these times will adjust to your starter.')),
-    bakePanel(c),
+    h('section', { className: 'panel' }, h('h2', null, 'Baking'), bakeDetails(c)),
   ];
 }
 
@@ -667,9 +687,24 @@ function bakeView(id) {
     return [text, `Did you mean ${tl.fix.map(f => `${SHORT[f.key]} at ${clock(f.to)}`).join(' and ')}?${twelve ? ' (12 AM is midnight, 12 PM is noon.)' : ''} `,
       h('button', { type: 'button', onclick: () => { for (const f of tl.fix) b.times[STEP_TIME[f.key]] = new Date(f.to).toISOString(); change(); say('Times corrected.'); } }, tl.fix.length > 1 ? 'Correct these times' : 'Correct this time')];
   };
+  // The oven for this bake only. The recipe's own settings stay as they are.
+  const oven = { vessel: b.oven?.vessel ?? r.oven?.vessel ?? 'covered', type: (b.oven?.convection ?? r.convection) ? 'fan' : 'still' };
+  const ovenField = field('Oven setting', b.actual, 'ovenF', { unit: 'temp', onchange: change, hint: 'What the dial says. Blank uses the suggestion.' });
+  const baking = h('div', { 'aria-live': 'polite' }), stages = h('div', { className: 'stages' });
+  const drawBaking = () => {
+    const m = asMade(b), now = calculate(m), plan = c.bake, set = b.actual.ovenF;
+    stages.replaceChildren(...(now.errors.length ? [h('p', { className: 'muted' }, 'This bake’s recipe can’t be calculated.')] : stagePanels(now, m)));
+    if (now.errors.length) return baking.replaceChildren();
+    const k = now.bake, suggested = calculate({ ...m, oven: { ...m.oven, setF: null } }).bake;
+    ovenField.querySelector('input').placeholder = ovenTemp(suggested.ovenF).replace(/\D+$/, '');
+    const moved = plan && (k.low !== plan.low || k.high !== plan.high || k.ovenF !== plan.ovenF || k.vessel !== plan.vessel || k.convection !== plan.convection);
+    baking.replaceChildren(...[set != null && !ovenInRange(set) && h('p', { className: 'error' }, `Enter an oven setting between ${ovenTemp(300)} and ${ovenTemp(1000)}. Until then, this uses the suggested setting.`),
+      moved && h('p', { className: 'muted' }, `Changed for this bake. The recipe’s plan was ${ovenTemp(plan.ovenF)} for ${plan.low}–${plan.high} min.`), ...bakeDetails(now)].filter(Boolean));
+  };
+  const ovenChange = () => { b.oven = { vessel: oven.vessel, convection: oven.type === 'fan' }; change(); };
   refreshBake = drawPlan;
   const drawResult = () => {
-    drawPlan(); drawMade();
+    drawPlan(); drawMade(); drawBaking();
     const rows = [['Levain peak', b.predicted.peakH, levainActual(b)], [coldBulk ? 'Bulk before the fridge' : 'Bulk', b.predicted.bulkH, bulkActual(b)]];
     result.replaceChildren(h('table', null, h('thead', null, h('tr', null, h('th', null, ''), h('th', null, 'Predicted'), h('th', null, 'Actual'))),
       h('tbody', null, rows.map(([n, p, a]) => h('tr', null, h('td', null, n), h('td', null, dur(p)), h('td', null, dur(a)))),
@@ -699,6 +734,7 @@ function bakeView(id) {
       field('Bake name', b, 'name', { type: 'text', placeholder: r.name || 'Untitled recipe', hint: recipeName(b) ? `Recipe: ${recipeName(b)}. Leave blank to use its name.` : null, onchange: () => { title.textContent = bakeName(b); change(); } }),
       field('Bake date', b, 'date', { type: 'date', required: true, onchange: v => { if (!v) b.date = localInput(Date.now()).slice(0, 10); change(); } }))),
     schedule,
+    h('details', { className: 'stage-list', open: !b.times.mixed && !b.times.baked }, h('summary', null, 'Ingredients for each stage'), stages),
     h('div', { className: 'split' },
       h('div', null,
         h('section', { className: 'panel' }, h('h2', null, 'What you used'),
@@ -723,12 +759,20 @@ function bakeView(id) {
             field('pH at end of bulk', b.actual, 'ph', { onchange: change, hint: 'Optional' }),
             // Replaced by logged times; shown only for bakes that already have it.
             b.actual.proofH != null && field('Final proof', b.actual, 'proofH', { unit: 'h', onchange: change }),
-            field('Oven setting', b.actual, 'ovenF', { unit: 'temp', onchange: change, hint: c.errors.length ? null : `Planned ${ovenTemp(c.bake.ovenF)}` }),
-            field('Bake time', b.actual, 'bakeMin', { unit: 'min', onchange: change, hint: c.errors.length ? null : `Planned ${c.bake.low}–${c.bake.high}` }),
-            field('Inside the loaf', b.actual, 'internalF', { unit: 'temp', onchange: change, hint: c.errors.length ? null : `Aim for ${inside(c.bake)}` }),
-            field('Baked weight', b.actual, 'bakedWeight', { unit: 'g per loaf', onchange: change })),
+          ),
           h('h3', null, 'Predicted and actual'), result,
-          h('small', null, coldBulk ? 'To teach the calculator your starter’s speed, log Mix dough and Into fridge on the timeline, plus the dough’s temperature and its rise going into the fridge.' : 'To teach the calculator your starter’s speed, log Mix dough and Shape on the timeline, plus dough temperature and rise.'))),
+          h('small', null, coldBulk ? 'To teach the calculator your starter’s speed, log Mix dough and Into fridge on the timeline, plus the dough’s temperature and its rise going into the fridge.' : 'To teach the calculator your starter’s speed, log Mix dough and Shape on the timeline, plus dough temperature and rise.')),
+        h('section', { className: 'panel' }, h('h2', null, 'Baking'),
+          h('p', { className: 'muted' }, 'Change these for this bake only. The bake time updates, and your recipe stays the same.'),
+          h('div', { className: 'fields' }, ovenField,
+            select('Baked', oven, 'vessel', { covered: 'In a covered pot', open: 'On a stone with steam' }, ovenChange),
+            select('Oven', oven, 'type', { still: 'Conventional', fan: 'Convection (fan)' }, ovenChange)),
+          h('p', null), baking,
+          h('h3', null, 'How it went'),
+          h('div', { className: 'fields' },
+            field('Actual bake time', b.actual, 'bakeMin', { unit: 'min', onchange: change }),
+            field('Inside the loaf', b.actual, 'internalF', { unit: 'temp', onchange: change }),
+            field('Baked weight', b.actual, 'bakedWeight', { unit: 'g per loaf', onchange: change })))),
       h('div', null,
         h('section', { className: 'panel' }, h('h2', null, 'How it turned out'),
           choices('Proofing, judged from the crumb', b, 'proofing', Object.entries(PROOFING), change),

@@ -101,15 +101,16 @@ export const DEFAULT_OVEN_F = 450;
  * - Time: 43 min for 900 g of dough at 450°F, a rule of thumb, scaled by weight^(2/3) and by the gap between
  *   the oven and the boiling point. At altitude this falls between King Arthur (17-27% shorter) and
  *   The Perfect Loaf (no shorter once the oven is hotter).
+ * - setF: what the oven's dial is really set to, with the fan on if it has one. Replaces the suggested setting.
  * - Inside: lean bread is done 2-7°F below boiling, which is the usual 205-210°F at sea level.
  */
-export function bakePlan({ doughG, altitudeFt = 0, convection = false, seaLevelF = DEFAULT_OVEN_F, vessel = 'covered' }) {
+export function bakePlan({ doughG, altitudeFt = 0, convection = false, seaLevelF = DEFAULT_OVEN_F, vessel = 'covered', setF = null }) {
   const boil = boilingF(altitudeFt);
-  const extra = altitudeFt < 3000 ? 0 : 15 + Math.min(10, (altitudeFt - 3000) / 200);
-  const equivalentF = seaLevelF + Math.round(extra / 5) * 5;
+  const extra = setF != null || altitudeFt < 3000 ? 0 : Math.round((15 + Math.min(10, (altitudeFt - 3000) / 200)) / 5) * 5;
+  const equivalentF = setF != null ? setF + (convection ? 25 : 0) : seaLevelF + extra;
   const minutes = 43 * (doughG / 900) ** (2 / 3) * (DEFAULT_OVEN_F - 212) / (equivalentF - boil);
   return {
-    stillF: equivalentF, ovenF: equivalentF - (convection ? 25 : 0), extraF: equivalentF - seaLevelF, convection, vessel, altitudeFt, boilF: boil,
+    stillF: equivalentF, ovenF: equivalentF - (convection ? 25 : 0), extraF: extra, convection, vessel, altitudeFt, boilF: boil,
     minutes, low: Math.round(minutes * 0.9), high: Math.round(minutes * 1.1),
     firstStage: Math.round(minutes * (vessel === 'covered' ? 2 / 3 : 0.4)), internalF: [boil - 7, boil - 2],
   };
@@ -194,9 +195,16 @@ const inRange = t => t >= MIN_TEMP && t <= MAX_TEMP;
 /** The planned weights for a bake, in weights form. */
 export const plannedWeights = (r, digits) => r.mode === 'weights' ? r : toWeights(r, digits);
 
-/** The recipe with the amounts and room temperature that were really used. May not be calculable. */
+export const ovenInRange = f => f >= 300 && f <= 1000;
+/** The bake's plan with the oven it was really baked in: b.oven {vessel, convection} and the setting in b.actual.ovenF. */
+function ovenUsed(b) {
+  const plan = b.recipe, o = b.oven ?? {}, setF = ovenInRange(b.actual?.ovenF) ? b.actual.ovenF : null;
+  if (setF == null && o.vessel == null && o.convection == null) return plan;
+  return { ...plan, convection: o.convection ?? plan.convection, oven: { ...plan.oven, vessel: o.vessel ?? plan.oven?.vessel, setF } };
+}
+/** The recipe with the amounts, room temperature and oven that were really used. May not be calculable. */
 export function madeRecipe(b) {
-  const plan = b.recipe, u = b.used, room = b.actual?.roomTempF;
+  const plan = ovenUsed(b), u = b.used, room = b.actual?.roomTempF;
   const r = inRange(room) ? { ...plan, roomTempF: room } : plan;
   if (!u) return r;
   const weighed = plan.mode === 'weights', p = plannedWeights(plan, 6), flourId = f => [f.type, f.brand, f.name, f.protein].join('|');
@@ -216,7 +224,7 @@ export function madeRecipe(b) {
 /** As madeRecipe, but falls back to the plan while the amounts entered can't be right. */
 export function asMade(b) {
   const m = madeRecipe(b);
-  return m === b.recipe || !calculate(m).errors.length ? m : b.recipe;
+  return m === b.recipe || !calculate(m).errors.length ? m : ovenUsed(b);
 }
 
 const asPercent = r => r.mode === 'weights' ? { ...r, ...fromWeights(r) } : r;
@@ -295,7 +303,7 @@ export function validate(r) {
   for (const f of r.flours) { check(f.pct, 'flour share'); check(f.protein, 'flour protein'); }
   for (const m of r.mixins) check(m.pct, 'mix-in amount');
   if (r.altitudeFt != null && !(r.altitudeFt >= -1500 && r.altitudeFt <= 20000)) errors.push('Enter an altitude between -1,500 and 20,000 ft (-450 and 6,100 m).');
-  if (r.oven?.tempF != null && !(r.oven.tempF >= 300 && r.oven.tempF <= 1000)) errors.push('Enter an oven temperature between 300 and 1,000°F (150 and 540°C).');
+  if (r.oven?.tempF != null && !ovenInRange(r.oven.tempF)) errors.push('Enter an oven temperature between 300 and 1,000°F (150 and 540°C).');
   const total = sum(r.flours.map(f => f.pct));
   if (Math.abs(total - 100) > 0.05) errors.push(`Flour percentages add up to ${+total.toFixed(1)}%. They need to total 100%.`);
   const t = r.fermentTempF ?? r.roomTempF;
@@ -404,7 +412,7 @@ export function calculate(r, calibration = { bulk: 1, levain: 1, bulkN: 0, levai
   if (made !== plan && made.build < levain - 0.5) warnings.push('The levain added to the dough weighs more than the levain you built. Check those weights.');
   if (r.proof === 'bulk' && fridgeHours < 6) warnings.push('Dough takes about 4 hours to chill through. With under 6 hours in the fridge, go by the rise.');
   if (r.proof === 'bulk' && tempF < 60) warnings.push('At this temperature cold dough warms and proofs very slowly. The final proof time is rough.');
-  const bake = bakePlan({ doughG: loafDough, altitudeFt: r.altitudeFt ?? 0, convection: r.convection, seaLevelF: r.oven?.tempF ?? DEFAULT_OVEN_F, vessel: r.oven?.vessel });
+  const bake = bakePlan({ doughG: loafDough, altitudeFt: r.altitudeFt ?? 0, convection: r.convection, seaLevelF: r.oven?.tempF ?? DEFAULT_OVEN_F, vessel: r.oven?.vessel, setF: r.oven?.setF });
   if (bake.ovenF > 500) warnings.push('The suggested oven setting is above 500°F (260°C). Check that your oven, pot and lid handle are rated for it.');
   if (waterTempF != null && r.knead === 'mixer' && rye < 50 && !a.frictionF) warnings.push('A stand mixer warms the dough. Enter that under Mixer friction in Advanced, or the dough will end up warmer than your target.');
   if (rye >= 50) warnings.push('Mostly-rye dough does not rise like wheat dough. Judge bulk by surface cracks and bubbles, not % rise.');
@@ -440,6 +448,21 @@ export function calculate(r, calibration = { bulk: 1, levain: 1, bulkN: 0, levai
     comfortableHydration: [lowH, lowH + 10],
     peak, bulk, rise, roomProof, bake, fridgeRise, fridgeHours, autolyseMin, autolyseHydration, waterTempF, steps,
   };
+}
+
+/**
+ * What goes into the bowl at each stage, as {items: [{key, name, weight}], total}. autolyse is null when there isn't one.
+ * The mix starts from the autolysed dough, so its total is the whole dough.
+ */
+export function doughStages(c) {
+  const stage = items => { const used = items.filter(x => x.weight > 0); return { items: used, total: sum(used.map(x => x.weight)) }; };
+  const flours = c.flours.map(f => ({ key: 'flour', name: f.name, weight: f.weight }));
+  const levain = { key: 'levain', name: 'Ripe levain', weight: c.levain.weight }, salt = { key: 'salt', name: 'Salt', weight: c.salt };
+  const mixins = c.mixins.map(m => ({ key: 'mixin', name: m.name || 'Mix-in', weight: m.weight }));
+  if (!c.autolyseMin) return { autolyse: null, mix: stage([...flours, { key: 'water', name: 'Water', weight: c.water }, levain, salt, ...mixins]) };
+  const held = c.reserve > 0;
+  const autolyse = stage([...flours, { key: 'water', name: 'Water', weight: c.water - c.reserve }, ...(held ? [] : [salt])]);
+  return { autolyse, mix: stage([{ key: 'autolyse', name: 'Autolysed dough', weight: autolyse.total }, levain, ...(held ? [{ key: 'water', name: 'Water you kept back', weight: c.reserve }, salt] : []), ...mixins]) };
 }
 
 // --- Planning from goal times -----------------------------------------------

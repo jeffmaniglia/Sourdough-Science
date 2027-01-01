@@ -88,6 +88,9 @@ p, td { overflow-wrap: anywhere; }
   .line { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 42px; } .line:not(.mix) > label:first-child { grid-column: 1 / -1; }
 }
 
+.stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 0 16px; align-items: start; }
+.stage-list { margin: 0 0 16px; } .stage-list .panel { margin: 8px 0; } .panel table + p { margin-top: 12px; }
+
 /* Schedule timeline */
 :root { --cold: #2b6f9e; } @media (prefers-color-scheme: dark) { :root { --cold: #86c3ea; } }
 .calc { display: flex; flex-direction: column; } .calc > * { min-width: 0; }

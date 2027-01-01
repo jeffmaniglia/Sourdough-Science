@@ -72,9 +72,15 @@ npm test
 - **Percentages** plans a dough from a target weight.
 - **Weights** takes the grams you used and works out the percentages. Use it for a dough you've already started or a past bake.
 
+## Putting the dough together
+
+Ingredients are grouped by stage: the levain, the autolyse, then the dough mix, each with exact weights. They're in the calculator and on each bake's page, where they follow the amounts you really used.
+
 ## Altitude and oven
 
 Altitude and oven type are set once, on the calculator, and apply to every recipe. They adjust the oven setting, bake time, the loaf temperature to aim for, and bulk time. Each bake keeps the values it was logged with.
+
+To bake differently once, use the Baking section on the bake's page. Change the oven setting, pot or stone, or the fan, and that bake's time updates. The recipe doesn't change.
 
 ## Planning from goal times
 
