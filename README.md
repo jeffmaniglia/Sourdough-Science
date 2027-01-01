@@ -67,6 +67,10 @@ Please report bugs and ideas at https://github.com/jeffmaniglia/Sourdough-Scienc
 npm test
 ```
 
+## Design and Recipe
+
+The calculator has two tabs. **Design** holds everything you choose: the flour, water, levain, temperatures, folds and oven. **Recipe** holds what that works out to: the timeline, the weights for each stage, timing and baking. Recipe updates as you change Design, and its tab shows when something needs fixing or has a warning. Printing always prints the recipe.
+
 ## Two ways to enter a dough
 
 - **Percentages** plans a dough from a target weight.

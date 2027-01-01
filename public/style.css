@@ -104,7 +104,13 @@ button.small { min-height: 36px; padding: 4px 12px; font-size: .9rem; margin-top
 
 /* Schedule timeline */
 :root { --cold: #2b6f9e; } @media (prefers-color-scheme: dark) { :root { --cold: #86c3ea; } }
-.calc { display: flex; flex-direction: column; } .calc > * { min-width: 0; }
+/* The calculator's tabs */
+.tabs { display: flex; gap: 4px; position: sticky; top: 0; z-index: 6; background: var(--bg); border-bottom: 1px solid var(--line); margin-bottom: 16px; }
+.tabs button { flex: 0 1 auto; border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--muted); padding: 10px 18px; margin-bottom: -1px; font-size: 1.05rem; } .tabs button:hover { color: var(--ink); } .tabs button[aria-selected=true] { color: var(--ink); border-color: var(--accent); } .tabs button:focus-visible { outline-offset: -3px; }
+.flag:empty { display: none; } .flag { margin-left: 8px; padding: 2px 8px; border-radius: 99px; font-size: .82rem; background: var(--warn-bg); color: var(--warn); } .flag.bad { background: var(--bad); color: var(--panel); }
+.three-up { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 20px; align-items: start; } @media (max-width: 960px) { .three-up { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 520px) { .tabs button { flex: 1; } }
+@media print { .tabs { display: none; } .tab-panel[hidden] { display: block !important; } .three-up { display: block; } }
 .schedule .panel { position: relative; }
 .schedule-head { display: grid; grid-template-columns: 1fr minmax(0, 270px) minmax(0, 230px); gap: 14px; align-items: end; margin-bottom: 14px; }
 .schedule-head h2 { align-self: center; margin: 0; }
@@ -126,7 +132,7 @@ button.small { min-height: 36px; padding: 4px 12px; font-size: .9rem; margin-top
 .pop strong, .pop time { display: block; } .pop time { font-size: .88rem; opacity: .8; } .pop p { margin: 6px 0 0; font-size: .93rem; }
 @media screen { .schedule .steps { display: none; } }
 @media print { .schedule-head label, .timeline, .pop { display: none !important; } }
-@media (max-width: 860px) { .schedule { order: 1; } .schedule-head { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .schedule-head h2 { grid-column: 1 / -1; } }
+@media (max-width: 860px) { .schedule-head { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .schedule-head h2 { grid-column: 1 / -1; } }
 @media (max-width: 460px) { .schedule-head { grid-template-columns: minmax(0, 1fr); } }
 .timeline button { -webkit-tap-highlight-color: transparent; }
 /* Bake page timeline */

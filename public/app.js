@@ -199,7 +199,11 @@ function setMode(mode) {
   }
   keepDraft(); render();
 }
-function openDraft({ history, ...r }) { startAt = startFrom = null; draft = clone(r); keepDraft(); if (location.hash === '#/' || !location.hash) render(); else location.hash = '#/'; }
+// Which half of the calculator is showing. Kept for this browser tab, so reloading stays on the same one.
+let calcTab = 'design'; try { calcTab = sessionStorage.getItem('calcTab') === 'recipe' ? 'recipe' : 'design'; } catch { /* private mode */ }
+const keepTab = tab => { calcTab = tab; try { sessionStorage.setItem('calcTab', tab); } catch { /* private mode */ } };
+/** Opens a recipe in the calculator: a saved one on its Recipe tab, a new one on Design. */
+function openDraft({ history, ...r }, tab = r.id ? 'recipe' : 'design') { keepTab(tab); startAt = startFrom = null; draft = clone(r); keepDraft(); if (location.hash === '#/' || !location.hash) render(); else location.hash = '#/'; }
 
 const changeValue = (c, v) => v == null ? '–' : c.unit === 'temp' ? temp(v) : c.unit === 'proof' ? FRIDGE[v]
   : c.unit === 'parts' ? v.map(x => `${num(x.pct)}% ${x.type ? flourName(x) : x.name || 'mix-in'}`).join(', ') || 'none' : num(v, 2) + c.unit;
@@ -243,7 +247,7 @@ function goalText(r, { missed, altTempF, altPct }) {
 
 function calculatorView() {
   const r = draft, results = h('div'), schedule = h('div', { className: 'schedule' }), weighed = r.mode === 'weights';
-  const goalNote = h('div');
+  const goalNote = h('div'), flag = h('span');
   const update = () => {
     if (!weighed && r.goals) {
       const solved = solveLevain(kitchen(r), cal(r));
@@ -256,7 +260,9 @@ function calculatorView() {
       if (d) { r.flours.forEach((f, i) => { f.pct = d.flours[i].pct; }); r.mixins.forEach((m, i) => { m.pct = d.mixins[i].pct; }); Object.assign(r.levain, d.levain); Object.assign(r, { hydration: d.hydration, salt: d.salt, weightMode: 'dough', loafWeight: d.loafWeight }); }
       setTotal();
     }
-    keepDraft(); results.replaceChildren(...resultPanels(r)); schedule.replaceChildren(...schedulePanel(r)); };
+    keepDraft(); results.replaceChildren(...resultPanels(r, () => tabs.show('design'))); schedule.replaceChildren(...schedulePanel(r));
+    const { errors, warnings } = calculate(kitchen(r), cal(r)), fix = new Set(errors).size;
+    flag.textContent = fix ? `${fix} to fix` : warnings.length ? `${warnings.length} ${warnings.length === 1 ? 'warning' : 'warnings'}` : ''; flag.className = fix ? 'flag bad' : 'flag'; };
   const setTotal = () => { total.textContent = weighed ? `Total ${num(r.flours.reduce((a, f) => a + (f.weight || 0), 0))} g` : `Total ${num(r.flours.reduce((a, f) => a + (f.pct || 0), 0))}%`; };
   const total = h('span', { className: 'muted' });
   const flourRows = h('div'), mixRows = h('div');
@@ -285,7 +291,7 @@ function calculatorView() {
   refreshMenus = () => { drawFlours(); drawLevainFlour(); };
 
   const save = attempt(async () => {
-    if (!r.name.trim()) { say('Give the recipe a name first.'); nameField.querySelector('input').focus(); return; }
+    if (!r.name.trim()) { say('Give the recipe a name first.'); tabs.show('design'); nameField.querySelector('input').focus(); return; }
     const errs = calculate(kitchen(r)).errors; if (errs.length) return say(errs[0]);
     const copy = await saveRecipe({ ...r, id: r.id ?? uid() }, { check: true }); if (!copy) return;
     r.id = copy.id; r.updated = copy.updated; keepDraft(); if (stale) stale.remove(); past.replaceChildren(...[recipeHistory(r)].filter(Boolean)); say('Recipe saved.');
@@ -316,8 +322,8 @@ function calculatorView() {
   const plan = { by: r.goals ? 'times' : 'amounts' };
   const mode = { v: r.mode ?? 'percent' }, w = r.weights;
   const now = state.recipes.find(x => x.id === r.id), past = h('div', null, recipeHistory(r));
-  const stale = now && now.updated !== r.updated && h('p', { className: 'warn' }, 'This recipe has been updated since you opened it here. ', h('button', { type: 'button', onclick: () => openDraft(now) }, 'Load the latest'));
-  const form = h('form', { onsubmit: e => e.preventDefault() }, stale,
+  const stale = now && now.updated !== r.updated && h('p', { className: 'warn' }, 'This recipe has been updated since you opened it here. ', h('button', { type: 'button', onclick: () => openDraft(now, 'design') }, 'Load the latest'));
+  const form = h('form', { onsubmit: e => e.preventDefault() }, stale, h('div', { className: 'split' }, h('div', null,
     h('section', { className: 'panel' }, nameField, h('p', null), field('Recipe notes', r, 'notes', { type: 'textarea', onchange: keepDraft }),
       h('p', null), h('small', null, 'A recipe is your ideal. Record what you really used on each bake’s page, then update the recipe from there as you learn.'), past),
     h('section', { className: 'panel' }, choices('Enter the dough as', mode, 'v', [['percent', 'Percentages'], ['weights', 'Weights']], () => setMode(mode.v)),
@@ -330,7 +336,13 @@ function calculatorView() {
         field('Room temperature', r, 'roomTempF', { unit: 'temp', onchange: update }),
         field('Proofer temperature', r, 'fermentTempF', { unit: 'temp', onchange: update, placeholder: 'Same as room', hint: 'Only if you ferment somewhere warmer or cooler' }),
         select('Fridge', r, 'proof', FRIDGE, () => { drawFridge(); update(); }), fridgeField)),
-    h('section', { className: 'panel' }, h('h2', null, weighed ? 'Dough' : 'Formula'),
+    h('section', { className: 'panel' }, h('h2', null, 'Kitchen and oven'),
+      h('div', { className: 'fields' },
+        field('Altitude', place, 'alt', { unit: celsius() ? 'm' : 'ft', placeholder: '0', hint: 'Saved for all recipes', onchange: v => { state.settings.altitudeFt = v == null ? null : celsius() ? v / 0.3048 : v; saveSettings(); update(); } }),
+        select('Oven', place, 'oven', { still: 'Conventional', fan: 'Convection (fan)' }, v => { state.settings.convection = v === 'fan'; saveSettings(); update(); }, 'Saved for all recipes'),
+        select('Baked', r.oven, 'vessel', { covered: 'In a covered pot', open: 'On a stone with steam' }, update),
+        field('Sea-level oven temperature', r.oven, 'tempF', { unit: 'temp', onchange: update, placeholder: ovenTemp(DEFAULT_OVEN_F).replace(/\D+$/, ''), hint: 'For a conventional oven. Adjusted for you.' })))),
+    h('div', null, h('section', { className: 'panel' }, h('h2', null, weighed ? 'Dough' : 'Formula'),
       h('div', { className: 'fields' }, weighed ? [
         field('Water', w, 'water', { unit: 'g', min: 0, onchange: update, hint: 'Not counting the levain' }),
         field('Levain', w, 'levain', { unit: 'g', min: 0, onchange: update, hint: 'Amount added to the dough' }),
@@ -361,12 +373,6 @@ function calculatorView() {
         field('Levain hydration', r.levain, 'hydration', { unit: '%', min: 0, onchange: update, hint: 'Suggested 50–125' }),
         field('Flour per part starter', r.levain, 'ratio', { min: 0, onchange: update, hint: 'Suggested 1–10. 0.5 is half as much flour as starter. Higher peaks later.' })],
         levainFlour), goalNote),
-    h('section', { className: 'panel' }, h('h2', null, 'Kitchen and oven'),
-      h('div', { className: 'fields' },
-        field('Altitude', place, 'alt', { unit: celsius() ? 'm' : 'ft', placeholder: '0', hint: 'Saved for all recipes', onchange: v => { state.settings.altitudeFt = v == null ? null : celsius() ? v / 0.3048 : v; saveSettings(); update(); } }),
-        select('Oven', place, 'oven', { still: 'Conventional', fan: 'Convection (fan)' }, v => { state.settings.convection = v === 'fan'; saveSettings(); update(); }, 'Saved for all recipes'),
-        select('Baked', r.oven, 'vessel', { covered: 'In a covered pot', open: 'On a stone with steam' }, update),
-        field('Sea-level oven temperature', r.oven, 'tempF', { unit: 'temp', onchange: update, placeholder: ovenTemp(DEFAULT_OVEN_F).replace(/\D+$/, ''), hint: 'For a conventional oven. Adjusted for you.' }))),
     h('details', { className: 'panel' }, h('summary', null, 'Advanced'),
       h('p', { className: 'muted' }, 'Set a target dough temperature to get the water temperature to use.'),
       h('div', { className: 'fields' },
@@ -375,18 +381,38 @@ function calculatorView() {
         field('Levain temp', r.advanced, 'levainTempF', { unit: 'temp', onchange: update, placeholder: 'Same as proofer' }),
         // a temperature difference, so it is converted without the 32° offset
         (() => { const o = { v: celsius() ? +((r.advanced.frictionF || 0) / 1.8).toFixed(2) : r.advanced.frictionF || 0 }; return field('Mixer friction', o, 'v', { unit: deg(), hint: '0 when mixing by hand', onchange: v => { r.advanced.frictionF = (v || 0) * (celsius() ? 1.8 : 1); update(); } }); })(),
-        field('Rise target', r, 'riseTarget', { unit: '%', onchange: update, placeholder: 'Automatic', hint: 'Overrides the temperature-based target' }))));
+        field('Rise target', r, 'riseTarget', { unit: '%', onchange: update, placeholder: 'Automatic', hint: 'Overrides the temperature-based target' }))))));
+  const tabs = calcTabs(form, h('div', null, schedule, results), flag);
 
   update();
   return [
     h('div', { className: 'top' },
-      h('div', null, h('h1', null, r.name || 'New recipe'), h('p', { className: 'muted' }, weighed ? 'Enter what you weighed. Percentages and timing update as you type.' : 'Enter your dough and room temperature. Weights and timing update as you type.')),
+      h('div', null, h('h1', null, r.name || 'New recipe'), h('p', { className: 'muted' }, weighed ? 'Enter what you weighed under Design. Recipe has the percentages and timing.' : 'Set up your dough under Design. Recipe has the weights, timeline and baking.')),
       h('div', { className: 'row' },
         h('button', { onclick: () => openDraft(blankDraft(r.mode)) }, 'New'),
         r.id && h('button', { onclick: () => { const c = clone(r); delete c.id; c.name += ' (copy)'; openDraft(c); } }, 'Duplicate'),
         h('button', { onclick: save }, 'Save recipe'), h('button', { className: 'primary', onclick: startBake }, weighed ? 'Log this bake' : 'Start a bake'))),
-    h('div', { className: 'calc' }, schedule, h('div', { className: 'split' }, form, results)),
+    h('div', { className: 'calc' }, tabs.bar, tabs.panels),
   ];
+}
+/** The calculator's two tabs: what you enter, and what it works out. Both stay up to date, and only the recipe prints. */
+function calcTabs(design, recipe, flag) {
+  const list = [['design', 'Design', design], ['recipe', 'Recipe', recipe]].map(([key, name, body]) => ({ key,
+    tab: h('button', { type: 'button', role: 'tab', id: `tab-${key}`, 'aria-controls': `panel-${key}`, onclick: () => show(key) }, name, key === 'recipe' && flag),
+    panel: h('div', { role: 'tabpanel', id: `panel-${key}`, className: 'tab-panel', 'aria-labelledby': `tab-${key}` }, body) }));
+  const bar = h('div', { className: 'tabs', role: 'tablist', 'aria-label': 'Calculator', onkeydown: e => {
+    if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+    const next = list.find(x => x.key !== calcTab); show(next.key); next.tab.focus();
+  } }, list.map(x => x.tab)), panels = h('div', null, list.map(x => x.panel));
+  const draw = () => { for (const { key, tab, panel } of list) { const on = key === calcTab; tab.setAttribute('aria-selected', on); tab.tabIndex = on ? 0 : -1; panel.hidden = !on; } };
+  const show = key => {
+    if (key === calcTab) return;
+    keepTab(key); draw();
+    // The bar stays in view while scrolling, so start the other tab from its top.
+    const top = panels.getBoundingClientRect().top - bar.offsetHeight; if (top < 0) scrollBy(0, top);
+  };
+  draw();
+  return { bar, panels, show };
 }
 
 const inside = k => `${temp(k.internalF[0]).replace(/°.$/, '')}–${temp(k.internalF[1])}`;
@@ -481,28 +507,28 @@ const stepText = (c, r) => ({
   bake: ['Bake', bakeText(c.bake)],
 });
 
-function resultPanels(r) {
+function resultPanels(r, toDesign) {
   const k = cal(r), c = calculate(kitchen(r), k);
-  if (c.errors.length) return [h('section', { className: 'panel' }, h('h2', null, r.mode === 'weights' ? 'To see your dough' : 'Fix these to see your recipe'), [...new Set(c.errors)].map(e => h('p', { className: 'error' }, e)))];
+  if (c.errors.length) return [h('section', { className: 'panel' }, h('h2', null, r.mode === 'weights' ? 'To see your dough' : 'Fix these to see your recipe'), [...new Set(c.errors)].map(e => h('p', { className: 'error' }, e)), h('button', { type: 'button', onclick: toDesign }, 'Go to Design'))];
   const row = (name, g, base) => h('tr', null, h('td', null, name), h('td', { className: 'muted' }, base == null ? '' : `${num(base)}%`), h('td', { className: 'big' }, grams(g)));
   const learned = [k.bulkN && `bulk time from ${k.bulkN} logged ${k.bulkN === 1 ? 'bake' : 'bakes'}`, k.levainN && `levain time from ${k.levainN}`].filter(Boolean);
   return [
     ...c.warnings.map(w => h('p', { className: 'warn' }, w)),
-    ...stagePanels(c, r),
-    h('section', { className: 'panel' }, h('h2', null, `Whole dough: ${r.loaves} × ${grams(c.loafDough)}`),
+    h('div', { className: 'three-up' }, stagePanels(c, r)),
+    h('div', { className: 'split' }, h('section', { className: 'panel' }, h('h2', null, `Whole dough: ${r.loaves} × ${grams(c.loafDough)}`),
       h('table', null, h('thead', null, h('tr', null, h('th', null, 'Ingredient'), h('th', null, 'Of all flour'), h('th', null, 'Total'))),
         h('tbody', null, c.flours.map(f => row(f.name, f.weight, f.weight / c.totalFlour * 100)), row('Water', c.water, c.water / c.totalFlour * 100),
           row('Levain', c.levain.weight, c.levain.weight / c.totalFlour * 100), row('Salt', c.salt, r.salt), c.mixins.map(m => row(m.name || 'Mix-in', m.weight, m.pct)),
           h('tr', { className: 'total' }, h('td', null, 'Total dough'), h('td'), h('td', { className: 'big' }, grams(c.doughWeight))))),
       h('p', { className: 'muted' }, `With the levain counted: ${num(r.hydration)}% hydration, ${num(c.protein)}% protein, ${num(c.whole, 0)}% whole grain, ${num(c.prefermentedPct)}% of flour prefermented. This flour is comfortable at about ${c.comfortableHydration.join('–')}% hydration.`)),
-    h('section', { className: 'panel' }, h('h2', null, `Timing at ${temp(c.tempF)}`),
+    h('div', null, h('section', { className: 'panel' }, h('h2', null, `Timing at ${temp(c.tempF)}`),
       h('div', { className: 'predict' },
         h('div', null, h('span', null, 'Levain peaks in'), h('b', null, range(c.peak))),
         h('div', null, h('span', null, 'Autolyse'), h('b', null, c.autolyseMin ? `${c.autolyseMin} min` : 'Skip')),
         h('div', null, h('span', null, c.fridgeRise == null ? 'Bulk ferment' : 'Bulk before the fridge'), h('b', null, range(c.bulk))),
         h('div', null, h('span', null, c.fridgeRise == null ? 'End bulk at' : 'Refrigerate at'), h('b', null, `${c.fridgeRise ?? c.rise}% rise`))),
       h('p', { className: 'muted' }, learned.length ? `Adjusted to your starter: ${learned.join(', ')}.` : 'Based on published tests. Log your bakes and these times will adjust to your starter.')),
-    h('section', { className: 'panel' }, h('h2', null, 'Baking'), bakeDetails(c)),
+    h('section', { className: 'panel' }, h('h2', null, 'Baking'), bakeDetails(c)))),
   ];
 }
 
