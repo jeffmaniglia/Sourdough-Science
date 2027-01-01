@@ -555,7 +555,16 @@ export const hoursBetween = (a, b) => {
 };
 /** Bulk time outside the fridge. */
 export const bulkActual = b => hoursBetween(b.times?.mixed, b.recipe.proof === 'bulk' ? b.times?.fridge : b.times?.bulkEnd);
-export const levainActual = b => b.levainPeak === 'early' ? null : hoursBetween(b.times?.fed, b.times?.peaked);
+/**
+ * From feeding the levain to its peak. Saying it had peaked when mixing (b.levainPeak 'yes') makes the mixing time the peak.
+ * Older bakes may have their own time for the peak, which is more exact.
+ */
+export function levainActual(b) {
+  const { fed, peaked, mixed } = b.times ?? {};
+  if (b.levainPeak === 'early') return null;
+  if (b.levainPeak === 'yes' && mixed && !(peaked && Date.parse(peaked) <= Date.parse(mixed))) return hoursBetween(fed, mixed);
+  return hoursBetween(fed, peaked);
+}
 
 /**
  * Compares logged times with the uncalibrated model at the temperature and rise actually measured.
@@ -581,20 +590,15 @@ export function calibrate(bakes) {
 
 // --- Following a bake -------------------------------------------------------
 /** Which logged time belongs to each timeline step. */
-export const STEP_TIME = { levain: 'fed', autolyse: 'autolyse', peak: 'peaked', mix: 'mixed', folds: 'folds', foldsEnd: 'foldsEnd', fridge: 'fridge', shape: 'bulkEnd', proof: 'proof', bake: 'baked' };
+export const STEP_TIME = { levain: 'fed', autolyse: 'autolyse', mix: 'mixed', folds: 'folds', foldsEnd: 'foldsEnd', fridge: 'fridge', shape: 'bulkEnd', proof: 'proof', bake: 'baked' };
 // Easy to forget to log, so these pass on their own once their estimated time is gone. The last fold is asked for.
 const PASSES = ['autolyse', 'folds'];
-// The levain ripens while the flour rests: both fall between feeding and mixing, in either order.
-const SIDE_BY_SIDE = ['autolyse', 'peak'];
+const ORDER = ['levain', 'autolyse', 'mix', 'folds', 'foldsEnd', 'fridge', 'shape', 'proof', 'bake'];
 
 /** The first pair of logged steps in the wrong order, as [earlier step, later step], or null. */
 function clash(T) {
-  for (const order of [['levain', 'peak', 'mix', 'folds', 'foldsEnd', 'fridge', 'shape', 'proof', 'bake'], ['levain', 'autolyse', 'mix']]) {
-    const logged = order.filter(k => T[k] != null);
-    const i = logged.findIndex((k, n) => n && T[k] < T[logged[n - 1]]);
-    if (i > 0) return [logged[i - 1], logged[i]];
-  }
-  return null;
+  const logged = ORDER.filter(k => T[k] != null), i = logged.findIndex((k, n) => n && T[k] < T[logged[n - 1]]);
+  return i > 0 ? [logged[i - 1], logged[i]] : null;
 }
 /**
  * The fewest AM/PM or one-day corrections (up to 3) that put logged steps back in order. Where several would do,
@@ -661,7 +665,6 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
   // First estimate for each step, then hold every estimate between the logged steps around it.
   const t = { mix };
   t.levain = Math.min(mix - peakGap, T.autolyse ?? Infinity, T.peaked ?? Infinity);
-  t.peak = Math.min((T.fed ?? t.levain) + peakGap, mix);
   t.autolyse = mix - restMs;
   t.folds = mix + firstFold;
   t.foldsEnd = (T.folds ?? t.folds) + (plan.folds.count - 1) * firstFold;
@@ -671,36 +674,20 @@ export function bakeTimeline(b, calibration, now = Date.now()) {
   t.bake = (T.proof ?? t.proof) + gap(live, 'proof', 'bake');
 
   const keys = plan.steps.map(s => s.key);
-  if (b.levainPeak !== 'early' && (made.levain.ratio > 0 || T.peaked != null)) keys.splice(keys.indexOf('mix'), 0, 'peak');
   const steps = keys.map(key => ({ key, time: T[STEP_TIME[key]] ?? t[key], logged: T[STEP_TIME[key]] != null }));
-  const beside = s => SIDE_BY_SIDE.includes(s.key);
-  let limit = Infinity, side = Infinity;
-  for (const s of [...steps].reverse()) {
-    if (s.key === 'levain') limit = Math.min(limit, side);
-    if (!s.logged) s.time = Math.min(s.time, limit);
-    if (beside(s)) side = Math.min(side, s.time); else limit = Math.min(limit, s.time);
-  }
-  limit = side = -Infinity;
-  for (const s of steps) {
-    if (s.key === 'mix') limit = Math.max(limit, side);
-    if (!s.logged) s.time = Math.max(s.time, limit);
-    if (beside(s)) side = Math.max(side, s.time); else limit = Math.max(limit, s.time);
-  }
-  const p = steps.findIndex(s => s.key === 'peak');
-  if (p > 0 && steps[p - 1].key === 'autolyse' && steps[p].time < steps[p - 1].time) steps.splice(p - 1, 2, steps[p], steps[p - 1]);
+  let limit = Infinity;
+  for (const s of [...steps].reverse()) { if (!s.logged) s.time = Math.min(s.time, limit); limit = Math.min(limit, s.time); }
+  limit = -Infinity;
+  for (const s of steps) { if (!s.logged) s.time = Math.max(s.time, limit); limit = Math.max(limit, s.time); }
 
-  // Logging a step means the ones before it are over, but autolyse and peak say nothing about each other.
-  const last = steps.findLastIndex(s => s.logged), mixIndex = steps.findIndex(s => s.key === 'mix');
-  steps.forEach((s, i) => {
-    const before = beside(s) ? steps[0] : steps[i - 1];
-    s.done = s.logged || (i < last && (!beside(s) || last >= mixIndex)) || (!unanchored && PASSES.includes(s.key) && s.time <= now && Boolean(before?.done));
-  });
+  // Logging a step means the ones before it are over.
+  const last = steps.findLastIndex(s => s.logged);
+  steps.forEach((s, i) => { s.done = s.logged || i < last || (!unanchored && PASSES.includes(s.key) && s.time <= now && Boolean(steps[i - 1]?.done)); });
   const next = steps.find(s => !s.done);
   if (next) next.next = true;
   const byStep = Object.fromEntries(steps.filter(s => s.logged).map(s => [s.key, T[STEP_TIME[s.key]]]));
   const outOfOrder = clash(byStep);
   const planned = Object.fromEntries(live.steps.map(s => [s.key, s.at * 36e5]));
-  planned.peak = planned.mix;
   const fix = outOfOrder && suggestTimeFix(byStep, planned);
   return { steps, plan, live, measured: useMeasured && measured !== plan.tempF ? measured : null, outOfOrder, fix, unanchored };
 }
@@ -713,7 +700,7 @@ export function currentStage(tl, now = Date.now()) {
   const step = k => tl.steps.find(s => s.key === k), rest = step('autolyse'), bake = step('bake'), next = tl.steps.find(s => s.next)?.key;
   // Logged as it goes into the oven, so the times are needed for a while yet.
   if (bake.logged) return now >= bake.time && now - bake.time < 2 * 36e5 ? 'bake' : null;
-  if (next === 'peak' || next === 'mix') {
+  if (next === 'mix') {
     // An autolyse nobody logged passes on its own when it's due to start; keep it up until the rest is over.
     const resting = rest && !rest.logged && (!rest.done || now < rest.time + tl.plan.autolyseMin * 6e4);
     return resting ? 'autolyse' : 'mix';

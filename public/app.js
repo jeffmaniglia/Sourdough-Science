@@ -482,7 +482,7 @@ let openPop = null;
 addEventListener('pointerdown', e => { if (openPop && !openPop.panel.contains(e.target)) openPop.close(); });
 
 // --- Schedule timeline ------------------------------------------------------
-const SHORT = { peak: 'Levain peaks', levain: 'Feed levain', autolyse: 'Autolyse', mix: 'Mix and knead dough', folds: 'Stretch and fold', foldsEnd: 'Last fold', fridge: 'Into fridge', shape: 'Shape', proof: 'Final proof', bake: 'Bake' };
+const SHORT = { levain: 'Feed levain', autolyse: 'Autolyse', mix: 'Mix and knead dough', folds: 'Stretch and fold', foldsEnd: 'Last fold', fridge: 'Into fridge', shape: 'Shape', proof: 'Final proof', bake: 'Bake' };
 const wait = hrs => hrs < 1 ? `${Math.round(hrs * 60)} min` : `${rough(hrs)} h`;
 
 const mixOffset = c => c.steps.find(s => s.key === 'mix').at;
@@ -770,9 +770,9 @@ function bakeView(id) {
     const tl = bakeTimeline(b, b.predicted.cal ?? learn(state.bakes.filter(x => x !== b), r.starterId));
     timeline = tl; syncStages(); drawFolds();
     if (!tl) { plan.draw([]); planNote.textContent = 'This bake’s recipe can’t be calculated, so there is no timeline.'; return; }
-    const m = asMade(b), before = { ...stepText(tl.plan, m), peak: ['Levain peaks', 'It should be domed, bubbly and just about to fall. Logging this teaches the calculator your levain’s speed. If you mix before it peaks, or aren’t sure, say so under Dough mix.'] }, after = stepText(tl.live, m);
+    const m = asMade(b), before = stepText(tl.plan, m), after = stepText(tl.live, m);
     plan.draw(tl.steps.map(s => {
-      const [title, info] = (['levain', 'autolyse', 'peak', 'mix'].includes(s.key) ? before : after)[s.key], field = STEP_TIME[s.key];
+      const [title, info] = (['levain', 'autolyse', 'mix'].includes(s.key) ? before : after)[s.key], field = STEP_TIME[s.key];
       return { ...s, label: s.key === 'mix' ? mixTitle(tl.plan) : null, title, info, unset: tl.unanchored, cold: isCold(s.key, r), note: s.logged ? 'Logged' : 'Estimated',
         wrong: tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]),
         state: tl.unanchored ? '' : tl.outOfOrder && (tl.fix ? tl.fix.some(f => f.key === s.key) : s.key === tl.outOfOrder[1]) ? 'Check time' : s.logged ? 'Logged' : s.next ? 'Next' : s.done ? '' : 'Estimated',
@@ -816,7 +816,8 @@ function bakeView(id) {
     const v = b.levainPeak ?? (b.times.peaked ? 'yes' : null);
     peakPick.querySelectorAll('input').forEach((x, i) => { x.checked = Object.keys(PEAKED)[i] === v; });
     skipBox.checked = Boolean(b.skipTiming);
-    peakNote.textContent = (v === 'early' ? 'A levain used early is less active, so bulk may take longer than estimated. Go by the rise. ' : '')
+    peakNote.textContent = (v === 'yes' && !b.skipTiming ? levainActual({ ...b, levainPeak: null }) ? `Uses the peak time you logged, ${clock(b.times.peaked)}. ` : 'The time you log for this step counts as the levain’s peak. If it peaked well before you mixed, choose Not sure. ' : '')
+      + (v === 'early' ? 'A levain used early is less active, so bulk may take longer than estimated. Go by the rise. ' : '')
       + (b.skipTiming ? 'This bake’s levain and bulk times won’t change your predictions.' : v === 'early' || v === 'unsure' ? 'Its bulk time still counts toward your predictions, but its levain time doesn’t.' : '');
   };
   const drawResult = () => {
@@ -882,7 +883,7 @@ function bakeView(id) {
             b.actual.proofH != null && field('Final proof', b.actual, 'proofH', { unit: 'h', onchange: change }),
           ),
           h('h3', null, 'Predicted and actual'), result,
-          h('small', null, coldBulk ? 'To teach the calculator your starter’s speed, log Mix and knead dough and Into fridge on the timeline, plus the dough’s temperature and its rise going into the fridge.' : 'To teach the calculator your starter’s speed, log Mix and knead dough and Shape on the timeline, plus dough temperature and rise.'),
+          h('small', null, coldBulk ? 'To teach the calculator your starter’s speed, log Mix and knead dough and Into fridge on the timeline, plus the dough’s temperature and its rise going into the fridge. For the levain, log Feed levain and answer the question under Dough mix.' : 'To teach the calculator your starter’s speed, log Mix and knead dough and Shape on the timeline, plus dough temperature and rise. For the levain, log Feed levain and answer the question under Dough mix.'),
           h('details', null, h('summary', null, 'Planned and actual dough'), made,
             h('p', { className: 'muted' }, `Planned at ${temp(planned)}${r.altitudeFt ? `, ${height(r.altitudeFt)} altitude` : ''}. ${FRIDGE[r.proof]}.`),
             b.starter && h('p', { className: 'muted' }, `Starter: ${b.starter.name}${b.starter.since ? `, ${age(b.starter.since, b.date)} old at this bake` : ''}`)))),

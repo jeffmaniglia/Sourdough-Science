@@ -94,7 +94,7 @@ In the Levain section, switch "Plan it by" to **Goal times** and enter when you 
 
 The Starters page tracks each starter's age, storage, feeding flour, last feeding and notes. Pick a starter in a recipe's Levain section and its timing is learned from its own bakes.
 
-If you had to mix before the levain peaked, or aren't sure it had, say so in the Dough mix section on the bake's page. That leaves the bake out of your starter's timing. Untick the box there to count its bulk time anyway, or tick it to leave out any other bake.
+To teach the calculator how fast your levain is, log when you fed it and when you mixed the dough, then answer "Had the levain peaked when you mixed?" in the Dough mix section. Yes counts the mixing time as the peak. If you mixed early or aren't sure, say so. That leaves the bake out of your starter's timing. Untick the box there to count its bulk time anyway, or tick it to leave out any other bake.
 
 ### Feeding reminders
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages, currentStage, foldPlan, recipeFromBake } from '../public/calc.js';
+import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages, currentStage, foldPlan, recipeFromBake, levainActual } from '../public/calc.js';
 import { BRANDS } from '../public/brands.js';
 
 const near = (a, b, tol = 0.01) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`);
@@ -235,15 +235,18 @@ test('calibration learns a fast starter and ignores incomplete bakes', () => {
 });
 
 test('a levain used early, or a bake left out, doesn’t teach the starter’s timing', () => {
-  const base = calculate(recipe()).bulk.hours, at = h => new Date(Date.parse('2026-12-31T00:00:00Z') + h * 36e5).toISOString();
+  const base = calculate(recipe()).bulk.hours, at = h => new Date(Date.parse(bake(base).times.mixed) + h * 36e5).toISOString();
   const full = o => { const b = bake(base * 0.8); return { ...b, ...o, times: { ...b.times, fed: at(-6), peaked: at(-1), ...o?.times } }; }, n = o => { const c = calibrate([full(o)]); return [c.bulkN, c.levainN]; };
   assert.deepEqual(n(), [1, 1]); assert.deepEqual(n({ levainPeak: 'yes', skipTiming: false }), [1, 1]);
   assert.deepEqual(n({ levainPeak: 'early' }), [1, 0]); assert.deepEqual(n({ levainPeak: 'unsure' }), [1, 0]);
   for (const levainPeak of [undefined, 'yes', 'early', 'unsure']) assert.deepEqual(n({ levainPeak, skipTiming: true }), [0, 0]);
   const rest = [bake(base * 0.8), bake(base * 0.8)]; assert.deepEqual(calibrate([...rest, { ...bake(base * 3), skipTiming: true }]), calibrate(rest));
-  // The peak leaves the timeline, and a time logged for it no longer counts as out of order.
-  const keys = tl => tl.steps.map(s => s.key); assert.ok(keys(live({ fed: 0 })).includes('peak')); assert.ok(!keys(live({ fed: 0 }, { levainPeak: 'early' })).includes('peak'));
-  assert.ok(live({ fed: 0, peaked: 6, mixed: 5 }).outOfOrder); assert.equal(live({ fed: 0, peaked: 6, mixed: 5 }, { levainPeak: 'early' }).outOfOrder, null);
+  // Without a peak time of its own, a bake where the levain had peaked uses the mixing time.
+  const hrs = (times, levainPeak) => levainActual({ levainPeak, times: Object.fromEntries(Object.entries(times).map(([k, h]) => [k, at(h)])) });
+  assert.deepEqual(['yes', 'early', 'unsure', undefined].map(v => hrs({ fed: -6, mixed: 0 }, v)), [6, null, null, null]);
+  assert.equal(hrs({ fed: -6, peaked: -1, mixed: 0 }, 'yes'), 5); assert.equal(hrs({ fed: -6, peaked: -1, mixed: 0 }), 5); assert.equal(hrs({ fed: -6, peaked: 1, mixed: 0 }, 'yes'), 6);
+  assert.equal(calibrate([{ ...bake(base), levainPeak: 'yes', times: { ...bake(base).times, fed: new Date(Date.parse(bake(base).times.mixed) - 6 * 36e5).toISOString() } }]).levainN, 1);
+  for (const levainPeak of [undefined, 'yes', 'early']) { const tl = live({ fed: 0, peaked: 6, mixed: 5 }, { levainPeak }); assert.ok(!tl.steps.some(s => s.key === 'peak')); assert.equal(tl.outOfOrder, null); }
 });
 
 test('fridge options change the schedule', () => {
@@ -277,7 +280,7 @@ const step = (tl, k) => tl.steps.find(s => s.key === k), hour = (tl, k) => (step
 
 test('bake timeline follows logged times', () => {
   const c = calculate(recipe()), planned = live({}, { planStart: new Date(T0).toISOString() });
-  c.steps.forEach(s => near(hour(planned, s.key), s.at, 1e-6)); near(hour(planned, 'peak'), hour(planned, 'mix'), 1e-6); assert.equal(planned.steps[0].next, true);
+  c.steps.forEach(s => near(hour(planned, s.key), s.at, 1e-6)); assert.equal(planned.steps[0].next, true);
   const late = live({ fed: 0, mixed: 12 });
   near(hour(late, 'mix'), 12); near(hour(late, 'shape'), 12 + c.bulk.hours, 1e-6); near(hour(late, 'autolyse'), 12 - c.autolyseMin / 60, 1e-6);
   assert.ok(step(late, 'autolyse').done && !step(late, 'autolyse').logged); assert.ok(step(late, 'folds').next);
@@ -294,7 +297,7 @@ test('bake timeline works back from later steps and uses the measured temperatur
   assert.ok(live({ mixed: 5, bulkEnd: 2 }).outOfOrder); assert.equal(live({}).unanchored, true); assert.equal(live({ fed: 0 }).unanchored, false);
   assert.ok(live({ autolyse: 9, mixed: 8 }).outOfOrder);
   near(hour(live({ autolyse: 3 }), 'mix'), 3 + c.autolyseMin / 60, 1e-6); near(hour(live({ folds: 3 }), 'mix'), 2.5, 1e-6); near(hour(live({ foldsEnd: 3 }), 'mix'), 1, 1e-6); near(hour(live({ knead: 3 }), 'mix'), 3, 1e-6); assert.ok(step(live({ knead: 3 }), 'mix').logged); near(hour(live({ mixed: 2, knead: 3 }), 'mix'), 2, 1e-6);
-  assert.deepEqual(live({ fed: 0, peaked: 5, mixed: 12 }).steps.slice(0, 4).map(s => s.key), ['levain', 'peak', 'autolyse', 'mix']);
+  assert.deepEqual(live({ fed: 0, peaked: 5, mixed: 12 }).steps.slice(0, 4).map(s => s.key), ['levain', 'autolyse', 'mix', 'folds']);
   for (const times of [{ fed: 0 }, { autolyse: 7 }, { peaked: 8 }, { folds: 9 }, { fed: 0, bulkEnd: 10 }, { fed: 0, folds: 4 }, { mixed: 8 }, { fridge: 15 }, { bulkEnd: 27 }, { proof: 28 }, { baked: 31 }]) for (const proof of ['room', 'cold', 'bulk']) {
     if (times.fridge && proof !== 'bulk') continue;
     const tl = live(times, { recipe: { proof } }); tl.steps.forEach((s, i) => assert.ok(Number.isFinite(s.time) && (!i || s.time >= tl.steps[i - 1].time), JSON.stringify([times, proof, s.key])));
@@ -302,7 +305,7 @@ test('bake timeline works back from later steps and uses the measured temperatur
 });
 
 test('estimates always fall between the logged steps around them', () => {
-  const keys = ['fed', 'peaked', 'mixed', 'folds', 'foldsEnd', 'fridge', 'bulkEnd', 'proof', 'baked'];
+  const keys = ['fed', 'mixed', 'folds', 'foldsEnd', 'fridge', 'bulkEnd', 'proof', 'baked'];
   for (const proof of ['room', 'cold', 'bulk']) for (const spacing of [0.1, 3, 40]) for (const a of keys) for (const z of [...keys, 'autolyse']) {
     if (proof !== 'bulk' && [a, z].includes('fridge')) continue;
     if (z !== 'autolyse' && keys.indexOf(z) <= keys.indexOf(a)) continue;
@@ -310,7 +313,7 @@ test('estimates always fall between the logged steps around them', () => {
     if (!times) continue;
     const tl = live(times, { recipe: { proof } }); assert.equal(tl.outOfOrder, null);
     tl.steps.forEach((s, i) => assert.ok(!i || s.time >= tl.steps[i - 1].time, JSON.stringify([times, proof, s.key])));
-    for (const [k, v] of Object.entries(times)) near(hour(tl, { fed: 'levain', peaked: 'peak', mixed: 'mix', bulkEnd: 'shape', baked: 'bake' }[k] ?? k), v, 1e-6);
+    for (const [k, v] of Object.entries(times)) near(hour(tl, { fed: 'levain', mixed: 'mix', bulkEnd: 'shape', baked: 'bake' }[k] ?? k), v, 1e-6);
   }
 });
 
@@ -355,30 +358,20 @@ test('protein from a nutrition label', () => {
   for (const bad of [[null, 30], [4, null], [0, 30], [40, 30], [4, 0], [-1, 30]]) assert.equal(labelProtein(...bad), null);
 });
 
-test('autolyse and levain peak are independent of each other', () => {
-  const s = (times, k, o) => step(live(times, o), k), order = (times, o) => live(times, o).steps.slice(1, 3).map(x => x.key);
-  // logging one never marks the other as done
-  assert.ok(!s({ fed: 0, autolyse: 3 }, 'peak').done); assert.ok(!s({ fed: 0, autolyse: 12 }, 'peak').done); assert.ok(s({ fed: 0, autolyse: 12 }, 'peak').next);
-  assert.ok(!s({ fed: 0, peaked: 5 }, 'autolyse').done);
-  // an unlogged peak doesn't hold up the autolyse
-  assert.ok(s({ fed: 0, mixed: 12 }, 'autolyse').done); assert.ok(s({ fed: 0 }, 'autolyse', { now: T0 + 30 * H }).done); assert.ok(!s({ fed: 0 }, 'peak', { now: T0 + 30 * H }).done);
-  // either order, and either logged time, is kept without a warning
-  assert.deepEqual(order({ fed: 0, autolyse: 6, peaked: 8 }), ['autolyse', 'peak']); assert.deepEqual(order({ fed: 0, autolyse: 8, peaked: 6 }), ['peak', 'autolyse']);
-  for (const times of [{ fed: 0, autolyse: 6, peaked: 8, mixed: 9 }, { fed: 0, autolyse: 8, peaked: 6, mixed: 9 }]) {
-    const tl = live(times); assert.equal(tl.outOfOrder, null); near(hour(tl, 'autolyse'), times.autolyse); near(hour(tl, 'peak'), times.peaked);
-  }
-  // logging the autolyse leaves the peak estimate alone, and the reverse
-  near(hour(live({ fed: 0, mixed: 12 }), 'peak'), hour(live({ fed: 0, mixed: 12, autolyse: 2 }), 'peak'), 1e-6);
+test('autolyse sits between feeding and mixing', () => {
+  const s = (times, k, o) => step(live(times, o), k);
+  assert.ok(s({ fed: 0, autolyse: 3 }, 'mix').next); assert.ok(!s({ fed: 0, autolyse: 12 }, 'mix').done); assert.ok(s({ fed: 0, mixed: 12 }, 'autolyse').done);
+  assert.ok(s({ fed: 0 }, 'autolyse', { now: T0 + 30 * H }).done); assert.ok(s({ fed: 0 }, 'mix', { now: T0 + 30 * H }).next);
   near(hour(live({ fed: 0, mixed: 12 }), 'autolyse'), hour(live({ fed: 0, mixed: 12, peaked: 11.8 }), 'autolyse'), 1e-6);
-  for (const k of ['autolyse', 'peak']) assert.ok(s({ mixed: 12 }, k).done);
+  assert.equal(live({ fed: 0, autolyse: 6, mixed: 9 }).outOfOrder, null); assert.deepEqual(live({ fed: 0, autolyse: 9.5, mixed: 9 }).outOfOrder, ['autolyse', 'mix']);
 });
 
 test('out-of-order times get the likely correction', () => {
   const at = (d, h, m = 0) => new Date(2026, 11, d, h, m).getTime(), h = 36e5;
-  const planned = { levain: 0, autolyse: 7 * h, peak: 7.8 * h, mix: 7.8 * h, folds: 8.5 * h, shape: 16 * h, proof: 17 * h, bake: 31 * h };
+  const planned = { levain: 0, autolyse: 7 * h, mix: 7.8 * h, folds: 8.5 * h, shape: 16 * h, proof: 17 * h, bake: 31 * h };
   const fix = T => suggestTimeFix(T, planned);
   // 12:30 and 12:45 AM entered for early afternoon
-  assert.deepEqual(fix({ levain: at(31, 8), autolyse: at(31, 8), peak: at(31, 0, 30), mix: at(31, 0, 45) }), [{ key: 'peak', to: at(31, 12, 30) }, { key: 'mix', to: at(31, 12, 45) }]);
+  assert.deepEqual(fix({ levain: at(31, 8), autolyse: at(31, 11), mix: at(31, 0, 30), folds: at(31, 0, 45) }), [{ key: 'mix', to: at(31, 12, 30) }, { key: 'folds', to: at(31, 12, 45) }]);
   // overnight levain with the next morning's date missed
   assert.deepEqual(fix({ levain: at(30, 22), mix: at(30, 7) }), [{ key: 'mix', to: at(31, 7) }]);
   assert.equal(fix({ levain: at(30, 8), mix: at(10, 8) }), null);
