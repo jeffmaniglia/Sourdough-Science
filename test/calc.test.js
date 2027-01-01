@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages, currentStage, inOven, foldPlan, recipeFromBake, levainActual } from '../public/calc.js';
+import { calculate, defaultRecipe, FLOURS, bulkHours, levainPeakHours, targetRise, calibrate, advise, autolyseMinutes, toWeights, fromWeights, blankWeights, fridgeGrowth, bakeTimeline, boilingF, bakePlan, pressureRatio, solveLevain, labelProtein, suggestTimeFix, asMade, madeRecipe, recipeChanges, applyChanges, factorValues, doughStages, currentStage, inOven, foldPlan, adaptRecipe, starterPace, recipeFromBake, levainActual } from '../public/calc.js';
 import { BRANDS } from '../public/brands.js';
 
 const near = (a, b, tol = 0.01) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`);
@@ -490,4 +490,25 @@ test('a recipe’s oven temperature is for your kitchen, or converted from sea l
   const plan = { ...recipe({ altitudeFt: 5000, oven: { vessel: 'covered', tempF: 460 } }), convection: false }, n = recipeFromBake({ recipe: plan, actual: { ovenF: 500 } });
   assert.ok(n.oven); assert.equal(n.recipe.oven.hereF, 500); assert.equal(n.recipe.oven.tempF, null);
   const same = recipeFromBake({ recipe: plan, actual: { ovenF: 485 } }); assert.equal(same.oven, false); assert.equal(same.recipe.oven.tempF, 460);
+});
+
+test('someone else’s recipe keeps its timing with your starter', () => {
+  const pace = (bulk, levain, n = 5) => ({ bulk, levain, bulkN: n, levainN: n }), fast = { pace: pace(0.8, 0.8), altitudeFt: 0 }, slow = { pace: pace(1.2, 1.25), altitudeFt: 0 };
+  for (const extra of [{}, { proof: 'room' }, { proof: 'bulk' }]) {
+    const r = recipe(extra), before = JSON.stringify(r), a = adaptRecipe(r, fast, slow);
+    assert.ok(a.changed && a.sameAmounts.bulkH > a.theirs.bulkH * 1.1 && a.sameAmounts.levainH > a.theirs.levainH * 1.1); // a slower starter, left alone, takes longer
+    near(a.adapted.bulkH / a.theirs.bulkH, 1, 0.01); near(a.adapted.levainH / a.theirs.levainH, 1, 0.01);
+    assert.ok(a.recipe.levain.pct > r.levain.pct && a.recipe.levain.ratio < r.levain.ratio); // so it gets more levain, fed less
+    assert.deepEqual([a.recipe.hydration, a.recipe.salt, a.recipe.flours], [r.hydration, r.salt, r.flours]); assert.equal(JSON.stringify(r), before);
+  }
+  const same = adaptRecipe(recipe(), fast, fast); assert.equal(same.changed, false); assert.deepEqual(same.recipe.levain, recipe().levain);
+  const far = adaptRecipe(recipe(), { pace: pace(0.5, 0.5), altitudeFt: 0 }, { pace: pace(2, 2), altitudeFt: 0 }); assert.ok(far.missed.length);
+  const unfed = adaptRecipe(recipe({ levain: { ...recipe().levain, ratio: 0 } }), fast, slow); assert.equal(unfed.recipe.levain.ratio, 0);
+  const none = { bulk: 1, levain: 1, bulkN: 0, levainN: 0 }; assert.deepEqual(adaptRecipe(recipe(), fast, { pace: none, altitudeFt: 0 }).known, { theirs: true, mine: false });
+  // By weight: turned into percentages first
+  const w = adaptRecipe(toWeights(recipe()), fast, slow); assert.equal(w.recipe.mode, 'percent'); assert.ok(!('weights' in w.recipe)); near(w.adapted.bulkH / w.theirs.bulkH, 1, 0.01);
+  // Their oven temperature moves to your altitude; one from sea level stays as written
+  const high = k => ({ ...k, altitudeFt: 5000 }), oven = (o, a, b) => adaptRecipe(recipe({ oven: { vessel: 'covered', ...o } }), a, b);
+  assert.deepEqual(oven({ hereF: 475 }, high(fast), fast).oven, { from: 475, to: 450 }); assert.equal(oven({ hereF: 450 }, fast, high(fast)).recipe.oven.hereF, 475); assert.equal(oven({ tempF: 450 }, fast, high(fast)).recipe.oven.tempF, 450);
+  assert.equal(adaptRecipe(recipe({ hydration: null }), fast, slow), null);
 });

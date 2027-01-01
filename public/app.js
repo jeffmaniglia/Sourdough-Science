@@ -1,6 +1,6 @@
 import {
   FLOURS, RATINGS, calculate, calibrate, defaultRecipe, targetRise, score, inOven, advise, factorValues,
-  bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F, bakePlan,
+  bulkActual, levainActual, toC, toF, blankWeights, fromWeights, toWeights, bakeTimeline, STEP_TIME, labelProtein, solveLevain, DEFAULT_OVEN_F, bakePlan, starterPace, adaptRecipe,
   plannedWeights, madeRecipe, asMade, recipeChanges, applyChanges, doughStages, ovenInRange, currentStage, foldPlan, recipeFromBake,
 } from './calc.js';
 
@@ -8,7 +8,7 @@ import { BRANDS } from './brands.js';
 import { scheduleError } from './calendar.js';
 
 const main = document.getElementById('main');
-const state = { recipes: [], bakes: [], starters: [], flours: [], settings: {}, backup: null, user: null, users: null };
+const state = { recipes: [], bakes: [], starters: [], flours: [], settings: {}, shared: { recipes: [], bakes: [], starters: [] }, backup: null, user: null, users: null };
 const uid = () => crypto.randomUUID?.() ?? '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (+c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> +c / 4).toString(16)); // plain http on a LAN has no randomUUID
 const clone = x => JSON.parse(JSON.stringify(x));
 
@@ -39,15 +39,7 @@ const dated = d => `${new Date(d).toLocaleDateString([], { weekday: 'short', mon
 const day = s => new Date(s + 'T12:00').toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
 // Altitude and oven type belong to the kitchen, so they live in settings and are stamped onto each bake.
 const kitchen = r => ({ ...r, altitudeFt: state.settings.altitudeFt ?? 0, convection: Boolean(state.settings.convection) });
-// Bakes logged before altitude existed were made here too; without this, altitude would be counted twice.
-// With a starter chosen, its own bakes set the pace; until it has some, all bakes do.
-function learn(bakes, starterId) {
-  const from = list => calibrate(list.map(b => b.recipe.altitudeFt == null ? { ...b, recipe: kitchen(b.recipe) } : b));
-  const all = from(bakes);
-  if (!starterId) return all;
-  const own = from(bakes.filter(b => b.recipe.starterId === starterId));
-  return { ...(own.bulkN ? { bulk: own.bulk, bulkN: own.bulkN } : { bulk: all.bulk, bulkN: all.bulkN }), ...(own.levainN ? { levain: own.levain, levainN: own.levainN } : { levain: all.levain, levainN: all.levainN }) };
-}
+const learn = (bakes, starterId) => starterPace(bakes, starterId, kitchen);
 const cal = r => learn(state.bakes, r?.starterId);
 const ovenTemp = f => celsius() ? `${Math.round(toC(f) / 5) * 5}°C` : `${Math.round(f / 5) * 5}°F`;
 const height = ft => celsius() ? `${Math.round(ft * 0.3048).toLocaleString()} m` : `${Math.round(ft).toLocaleString()} ft`;
@@ -249,7 +241,16 @@ function goalText(r, { missed, altTempF, altPct }) {
 function calculatorView() {
   const r = draft, results = h('div'), weighed = r.mode === 'weights', timeline = schedulePanel(r), schedule = h('div', { className: 'schedule' }, timeline.panel);
   const goalNote = h('div'), flag = h('span');
+  const fitNote = h('div', { 'aria-live': 'polite' });
+  /** After changing starter: the same amounts may now take a different time, so offer to keep the timing instead. Goal times do that by themselves. */
+  const offerFit = was => {
+    if (weighed || r.goals) return;
+    const k = kitchen(r), a = adaptRecipe(k, { ...k, pace: was }, { ...k, pace: cal(r) }); if (!a?.changed) return;
+    fitNote.replaceChildren(h('p', { className: 'warn' }, `With this starter, the same amounts take ${dur(a.sameAmounts.levainH)} for the levain to peak and ${dur(a.sameAmounts.bulkH)} for bulk, instead of ${dur(a.theirs.levainH)} and ${dur(a.theirs.bulkH)}.`),
+      h('button', { type: 'button', onclick: () => { Object.assign(r.levain, { pct: a.recipe.levain.pct, ratio: a.recipe.levain.ratio }); keepDraft(); render(); say('Levain changed to keep the timing.'); } }, `Keep the timing with ${num(a.recipe.levain.pct)}% levain, fed 1 : ${num(a.recipe.levain.ratio)}`));
+  };
   const update = () => {
+    fitNote.replaceChildren();
     if (!weighed && r.goals) {
       const solved = solveLevain(kitchen(r), cal(r));
       Object.assign(r.levain, solved.levain);
@@ -366,7 +367,7 @@ function calculatorView() {
   const now = state.recipes.find(x => x.id === r.id), past = h('div', null, recipeHistory(r));
   const stale = now && now.updated !== r.updated && h('p', { className: 'warn' }, 'This recipe has been updated since you opened it here. ', h('button', { type: 'button', onclick: () => openDraft(now, 'design') }, 'Load the latest'));
   const form = h('form', { onsubmit: e => e.preventDefault() }, stale, h('div', { className: 'split' }, h('div', null,
-    h('section', { className: 'panel' }, nameField, h('p', null), field('Recipe notes', r, 'notes', { type: 'textarea', onchange: keepDraft }),
+    h('section', { className: 'panel' }, nameField, r.from?.name && h('small', null, `Based on ${r.from.name}${r.from.by ? ` by ${r.from.by}` : ''}`), h('p', null), field('Recipe notes', r, 'notes', { type: 'textarea', onchange: keepDraft }),
       h('p', null), h('small', null, 'A recipe is your ideal. Record what you really used on each bake’s page, then update the recipe from there as you learn.'), past),
     h('section', { className: 'panel' }, choices('Enter the dough as', mode, 'v', [['percent', 'Percentages'], ['weights', 'Weights']], () => setMode(mode.v)),
       h('small', null, weighed ? 'For a dough you’ve already started, or to record a past bake. The percentages are worked out for you.' : 'For planning a dough from a target weight. Switch to weights if you’ve already mixed it.')),
@@ -403,7 +404,7 @@ function calculatorView() {
         h('button', { type: 'button', onclick: () => { r.mixins.push({ name: '', pct: weighed ? 0 : 10, weight: null }); drawMix(); update(); } }, 'Add mix-in'))),
     h('section', { className: 'panel' }, h('h2', null, weighed ? 'How you built the levain' : 'Levain'),
       !weighed && choices('Plan it by', plan, 'by', [['amounts', 'Amounts'], ['times', 'Goal times']], () => { r.goals = plan.by === 'times' ? currentTimes(r) : null; keepDraft(); render(); }),
-      state.starters.length > 0 && h('div', { className: 'fields wide' }, select('Your starter', starterPick, 'id', { '': 'Not chosen', ...Object.fromEntries(state.starters.map(s => [s.id, s.name])) }, v => { r.starterId = v || null; update(); }, 'Timing learns from this starter’s own bakes')),
+      state.starters.length > 0 && h('div', { className: 'fields wide' }, select('Your starter', starterPick, 'id', { '': 'Not chosen', ...Object.fromEntries(state.starters.map(s => [s.id, s.name])) }, v => { const was = cal(r); r.starterId = v || null; update(); offerFit(was); }, 'Timing learns from this starter’s own bakes'), fitNote),
       h('div', { className: 'fields' }, weighed ? [
         field('Starter', w, 'seed', { unit: 'g', min: 0, onchange: update, hint: 'Leave blank if you don’t know' }),
         field('Flour fed', w, 'feedFlour', { unit: 'g', min: 0, onchange: update }),
@@ -433,7 +434,7 @@ function calculatorView() {
       h('div', { className: 'row' },
         h('button', { onclick: () => openDraft(blankDraft(r.mode)) }, 'New'),
         r.id && h('button', { onclick: () => { const c = clone(r); delete c.id; c.name += ' (copy)'; openDraft(c); } }, 'Duplicate'),
-        h('button', { onclick: save }, 'Save recipe'), h('button', { className: 'primary', onclick: startBake }, weighed ? 'Log this bake' : 'Start a bake'))),
+        now && shareButton('recipes', r.id), h('button', { onclick: save }, 'Save recipe'), h('button', { className: 'primary', onclick: startBake }, weighed ? 'Log this bake' : 'Start a bake'))),
     h('div', { className: 'calc' }, tabs.top, tabs.panels),
   ];
 }
@@ -553,9 +554,10 @@ const stepText = (c, r) => ({
   bake: ['Bake', bakeText(c.bake)],
 });
 
-function resultPanels(r, toDesign) {
-  const k = cal(r), c = calculate(kitchen(r), k);
-  if (c.errors.length) return [h('section', { className: 'panel' }, h('h2', null, r.mode === 'weights' ? 'To see your dough' : 'Fix these to see your recipe'), [...new Set(c.errors)].map(e => h('p', { className: 'error' }, e)), h('button', { type: 'button', onclick: toDesign }, 'Go to Design'))];
+/** theirs {pace, whose}: someone else's recipe, in their kitchen with their starter. */
+function resultPanels(r, toDesign, theirs) {
+  const k = theirs?.pace ?? cal(r), c = calculate(theirs ? r : kitchen(r), k);
+  if (c.errors.length) return [h('section', { className: 'panel' }, h('h2', null, r.mode === 'weights' ? 'To see your dough' : 'Fix these to see your recipe'), [...new Set(c.errors)].map(e => h('p', { className: 'error' }, e)), toDesign && h('button', { type: 'button', onclick: toDesign }, 'Go to Design'))];
   const row = (name, g, base) => h('tr', null, h('td', null, name), h('td', { className: 'muted' }, base == null ? '' : `${num(base)}%`), h('td', { className: 'big' }, grams(g)));
   const learned = [k.bulkN && `bulk time from ${k.bulkN} logged ${k.bulkN === 1 ? 'bake' : 'bakes'}`, k.levainN && `levain time from ${k.levainN}`].filter(Boolean);
   return [
@@ -573,7 +575,7 @@ function resultPanels(r, toDesign) {
         h('div', null, h('span', null, 'Autolyse'), h('b', null, c.autolyseMin ? `${c.autolyseMin} min` : 'Skip')),
         h('div', null, h('span', null, c.fridgeRise == null ? 'Bulk ferment' : 'Bulk before the fridge'), h('b', null, range(c.bulk))),
         h('div', null, h('span', null, c.fridgeRise == null ? 'End bulk at' : 'Refrigerate at'), h('b', null, `${c.fridgeRise ?? c.rise}% rise`))),
-      h('p', { className: 'muted' }, learned.length ? `Adjusted to your starter: ${learned.join(', ')}.` : 'Based on published tests. Log your bakes and these times will adjust to your starter.')),
+      h('p', { className: 'muted' }, theirs ? `Timed for ${theirs.whose} starter.` : learned.length ? `Adjusted to your starter: ${learned.join(', ')}.` : 'Based on published tests. Log your bakes and these times will adjust to your starter.')),
     h('section', { className: 'panel' }, h('h2', null, 'Baking'), bakeDetails(c)))),
   ];
 }
@@ -1085,10 +1087,10 @@ function bakeView(id) {
 
   return [
     h('div', { className: 'top' }, h('div', null, h('a', { href: '#/bakes' }, 'All bakes'), title, saved),
-      h('button', { className: 'danger', onclick: attempt(async () => {
+      h('div', { className: 'row' }, shareButton('bakes', b.id), h('button', { className: 'danger', onclick: attempt(async () => {
         if (!confirm('Delete this bake and its photos?')) return;
         clearTimeout(timer); timer = null; await api('DELETE', `bakes/${b.id}`); state.bakes = state.bakes.filter(x => x !== b); location.hash = '#/bakes';
-      }) }, 'Delete bake')),
+      }) }, 'Delete bake'))),
     h('section', { className: 'panel' }, h('div', { className: 'fields wide' },
       field('Bake name', b, 'name', { type: 'text', placeholder: r.name || 'Untitled recipe', hint: recipeName(b) ? `Recipe: ${recipeName(b)}. Leave blank to use its name.` : null, onchange: () => { title.textContent = bakeName(b); change(); } }),
       dateField = field('Bake date', b, 'date', { type: 'date', required: true, onchange: v => { if (!v) b.date = localInput(Date.now()).slice(0, 10); change(); } }))),
@@ -1227,10 +1229,10 @@ function starterView(id) {
   });
   return [
     h('div', { className: 'top' }, h('div', null, h('a', { href: '#/starters' }, 'All starters'), h('h1', null, found ? found.name : 'New starter')),
-      found && h('button', { className: 'danger', onclick: attempt(async () => {
+      found && h('div', { className: 'row' }, shareButton('starters', id), h('button', { className: 'danger', onclick: attempt(async () => {
         if (!confirm(`Delete ${found.name}? Bakes made with it are kept.`)) return;
         await api('DELETE', `starters/${id}`); state.starters = state.starters.filter(x => x.id !== id); location.hash = '#/starters';
-      }) }, 'Delete starter')),
+      }) }, 'Delete starter'))),
     h('form', { className: 'narrow', onsubmit: save },
       h('section', { className: 'panel' }, h('div', { className: 'fields wide' },
         field('Name', s, 'name', { type: 'text', placeholder: 'e.g. Doughlene' }),
@@ -1249,6 +1251,132 @@ function starterView(id) {
       h('section', { className: 'panel' }, field('Notes', s, 'notes', { type: 'textarea', placeholder: 'Where it came from, how it smells, how quickly it rises…' })),
       h('div', { className: 'row' }, h('button', { className: 'primary' }, 'Save starter'), h('a', { className: 'button', href: '#/starters' }, 'Cancel'))),
   ];
+}
+
+// --- Community --------------------------------------------------------------
+const SHARE = {
+  recipes: { one: 'recipe', title: 'Recipes', seen: 'They see the saved version: its amounts, notes, oven settings, your altitude, and how fast your starter works. They can save their own copy, but can’t change yours.' },
+  bakes: { one: 'bake', title: 'Bakes', seen: 'They see its photos, scores, logged times and measurements, what worked, what didn’t and what to change, plus the recipe as you made it, your altitude, and how fast your starter works. The recipe’s own notes stay private.' },
+  starters: { one: 'starter', title: 'Starters', seen: 'They see its name, age, storage, feeding routine, flours, and how fast it works. Your notes, last feeding, reminders and container weight stay private.' },
+};
+const isShared = (kind, id) => Boolean(state.shared?.[kind]?.includes(id));
+/** A button that opens the sharing choices for one saved record. */
+function shareButton(kind, id) {
+  const btn = h('button', { type: 'button', 'aria-haspopup': 'dialog', onclick: () => open() }), label = () => { btn.textContent = isShared(kind, id) ? 'Shared' : 'Share'; };
+  const open = () => {
+    const on = isShared(kind, id), { one, seen } = SHARE[kind];
+    const box = h('dialog', { className: 'ask', 'aria-labelledby': 'share-title', onclose: () => box.remove() },
+      h('h2', { id: 'share-title' }, on ? `This ${one} is shared` : `Share this ${one}?`),
+      h('p', null, on ? 'Everyone with an account on this server can see it under Community, including changes you make later.' : 'Everyone with an account on this server will be able to see it under Community, including changes you make later. You can stop sharing at any time.'),
+      h('p', { className: 'muted' }, seen, kind === 'recipes' && on ? ' Copies people have already saved stay with them.' : ''),
+      h('div', { className: 'row' }, h('button', { type: 'button', className: on ? 'danger' : 'primary', onclick: attempt(async () => {
+        await flushBake(); await api(on ? 'DELETE' : 'PUT', `${kind}/${id}/share`, {});
+        const list = state.shared[kind]; if (on) list.splice(list.indexOf(id), 1); else list.push(id);
+        box.close(); label(); say(on ? 'No longer shared.' : 'Shared with everyone here.');
+      }) }, on ? 'Stop sharing' : 'Share'),
+      h('button', { type: 'button', onclick: () => { box.close(); location.hash = `#/community/${kind}/${id}`; } }, 'See what they see'), h('button', { type: 'button', onclick: () => box.close() }, 'Close')));
+    document.querySelector('main').append(box); box.showModal();
+  };
+  label(); return btn;
+}
+/** A page part that has to be fetched first. */
+function later(get) {
+  const box = h('div', null, h('p', { className: 'muted' }, 'Loading…'));
+  get().then(nodes => box.replaceChildren(...[nodes].flat(Infinity).filter(Boolean)), e => box.replaceChildren(h('p', { className: 'panel' }, e.message)));
+  return box;
+}
+const byline = x => x.by.id === state.user.id ? 'you' : x.by.name;
+const flourList = (flours = []) => flours.filter(f => f.pct > 0).map(f => `${flours.length > 1 ? `${num(f.pct)}% ` : ''}${f.type ? flourName(f) : 'flour'}`).join(', ');
+const speedText = (x, n) => !n ? 'not known yet' : x > 1.02 ? `${Math.round((x - 1) * 100)}% slower than average` : x < 0.98 ? `${Math.round((1 - x) * 100)}% faster than average` : 'about average';
+
+function communityView() {
+  const row = (kind, x, name, about, side) => h('li', null, h('div', { className: 'shared' }, kind === 'bakes' && x.photo && h('img', { src: `api/photos/${x.photo}`, alt: '', loading: 'lazy' }),
+    h('div', null, h('a', { className: 'name', href: `#/community/${kind}/${x.id}` }, name || 'Untitled'), h('div', { className: 'muted' }, [`Shared by ${byline(x)}`, ...about].filter(Boolean).join(' · ')))), side);
+  return [h('div', { className: 'top' }, h('div', null, h('h1', null, 'Community'), h('p', { className: 'muted' }, 'What people on this server have shared. To share something of yours, open it and choose Share.'))),
+    later(async () => {
+      const all = await api('GET', 'shared'), list = (kind, items) => h('section', null, h('h2', null, SHARE[kind].title), items.length ? h('ul', { className: 'list' }, items) : h('p', { className: 'panel muted' }, `No ${kind} shared yet.`));
+      return [
+        list('recipes', all.recipes.map(x => row('recipes', x, x.name, [x.hydration != null && `${num(x.hydration)}% hydration`, flourList(x.flours)]))),
+        list('bakes', all.bakes.map(x => row('bakes', x, x.name?.trim() || x.recipeName, [x.date && day(x.date), PROOFING[x.proofing]], x.score && h('span', { className: 'score' }, `${num(x.score)} / 5`)))),
+        list('starters', all.starters.map(x => row('starters', x, x.name, [x.since && `${age(x.since)} old`, KEPT[x.kept]]))),
+      ];
+    })];
+}
+/** Shared records come from other people, so anything might be missing. */
+const sharedRecipe = r => ({ ...defaultRecipe(), ...r, flours: r.flours ?? [], mixins: r.mixins ?? [], weights: r.weights ?? {}, levain: r.levain ?? {}, advanced: r.advanced ?? {}, oven: r.oven ?? { vessel: 'covered' } });
+const noPace = { bulk: 1, levain: 1, bulkN: 0, levainN: 0 };
+
+function sharedView(kind, id) {
+  if (!SHARE[kind]) return [h('h1', null, 'Page not found')];
+  return [h('a', { href: '#/community' }, 'Community'), later(async () => {
+    const x = await api('GET', `${kind}/${id}/shared`), own = x.by.id === state.user.id, name = x.name?.trim() || x.recipe?.name || 'Untitled';
+    const stop = attempt(async () => { if (!confirm(`Stop sharing “${name}” for everyone? ${x.by.name} keeps it.`)) return; await api('DELETE', `${kind}/${id}/share`); location.hash = '#/community'; });
+    const actions = h('div', { className: 'row' }, kind !== 'starters' && !own && h('button', { className: 'primary', onclick: () => copyDialog(kind, x, name) }, kind === 'bakes' ? 'Save its recipe' : 'Save a copy'),
+      own && h('a', { className: 'button', href: kind === 'recipes' ? '#/recipes' : `#/${kind}/${id}` }, `Your ${kind}`.replace('Your bakes', 'Open your bake').replace('Your starters', 'Open your starter')), !own && state.user.admin && x.sharedAt && h('button', { className: 'danger', onclick: stop }, 'Stop sharing'));
+    let body;
+    try { body = { recipes: sharedRecipePage, bakes: sharedBakePage, starters: sharedStarterPage }[kind](x); } catch { body = h('p', { className: 'panel' }, `This ${SHARE[kind].one} is incomplete, so it can’t be shown.`); actions.querySelector('.primary')?.remove(); }
+    return [h('div', { className: 'top' }, h('div', null, h('h1', null, name), h('p', { className: 'muted' }, x.sharedAt ? `Shared by ${byline(x)}` : 'A preview. Only you can see this until you share it.')), actions), body];
+  })];
+}
+const sharedStarterLine = x => x.starter && h('p', null, 'Starter: ', h('a', { href: `#/community/starters/${x.starter.id}` }, x.starter.name || 'Untitled'));
+function sharedRecipePage(x) {
+  const r = sharedRecipe(x), whose = x.by.id === state.user.id ? 'your' : `${x.by.name}’s`;
+  return [h('section', { className: 'panel' }, x.from?.name && h('p', { className: 'muted' }, `Based on ${x.from.name}${x.from.by ? ` by ${x.from.by}` : ''}`), x.notes && h('p', { className: 'starter-notes' }, x.notes), sharedStarterLine(x),
+    h('p', { className: 'muted' }, `Weights, times and oven settings are for ${whose} starter and kitchen, at ${height(r.altitudeFt ?? 0)}.${x.by.id === state.user.id ? '' : ' Save a copy to fit it to yours.'}`)), resultPanels(r, null, { pace: x.pace ?? noPace, whose })];
+}
+function sharedBakePage(x) {
+  const b = { ...x, recipe: sharedRecipe(x.recipe ?? {}), actual: x.actual ?? {}, times: x.times ?? {}, ratings: x.ratings ?? {} }, whose = x.by.id === state.user.id ? 'your' : `${x.by.name}’s`;
+  const tl = bakeTimeline(b, x.predicted?.cal ?? undefined), logged = tl?.steps.filter(s => s.logged) ?? [], row = (n, v) => v != null && v !== '' && h('tr', null, h('td', null, n), h('td', null, v)), a = b.actual;
+  const measured = [row('Room temperature', a.roomTempF != null ? temp(a.roomTempF) : null), row('Dough temperature', a.doughTempF != null ? temp(a.doughTempF) : null), row('Rise at end of bulk', a.risePct != null ? `${num(a.risePct)}%` : null), row('Oven setting', a.ovenF != null ? ovenTemp(a.ovenF) : null), row('Total bake time', a.bakeMin != null ? `${num(a.bakeMin)} min` : null), row('Inside the loaf', a.internalF != null ? temp(a.internalF) : null)].filter(Boolean);
+  return [
+    x.photos?.length > 0 && h('div', { className: 'photos' }, x.photos.map((p, i) => h('a', { href: `api/photos/${p}`, target: '_blank' }, h('img', { src: `api/photos/${p}`, alt: `Photo ${i + 1}`, loading: 'lazy' })))),
+    h('div', { className: 'split' }, h('section', { className: 'panel' }, h('h2', null, 'How it turned out'), h('p', null, h('span', { className: 'score' }, scoreText(b)), x.date ? ` · ${day(x.date)}` : ''),
+      h('table', null, h('tbody', null, row('Proofing', PROOFING[b.proofing]), ...Object.entries(RATINGS).map(([k, t]) => row(t, b.ratings[k] && `${b.ratings[k]} / 5`)).filter(Boolean))),
+      [['What worked', b.worked], ['What didn’t', b.didnt], ['Change next time', b.next]].map(([t, v]) => v?.trim() && [h('h3', null, t), h('p', { className: 'starter-notes' }, v)])),
+    h('section', { className: 'panel' }, h('h2', null, 'Times and measurements'), logged.length || measured.length ? h('table', null, h('tbody', null, logged.map(s => row(s.key === 'mix' ? mixTitle(tl.plan) : SHORT[s.key], dated(s.time))), measured)) : h('p', { className: 'muted' }, 'None were logged.'), h('p'), sharedStarterLine(x),
+      x.recipe?.id && h('p', null, 'Recipe: ', h('a', { href: `#/community/recipes/${x.recipe.id}` }, x.recipe.name || 'Untitled')))),
+    h('h2', null, 'What went in'), resultPanels(asMade(b), null, { pace: x.predicted?.cal ?? noPace, whose }),
+  ];
+}
+function sharedStarterPage(x) {
+  const p = x.pace ?? noPace, mine = state.starters.map(s => [s.name, learn(state.bakes, s.id)]), line = (name, k) => h('tr', null, h('td', null, name), h('td', null, speedText(k.levain, k.levainN)), h('td', null, speedText(k.bulk, k.bulkN)));
+  return [h('section', { className: 'panel' }, x.since && h('p', { className: 'age' }, `Continuously fed for ${age(x.since)}`), x.kept && h('p', null, `Kept: ${KEPT[x.kept].toLowerCase()}${x.keptNote ? ` (${x.keptNote})` : ''}`), x.flours?.length > 0 && h('p', null, `Fed: ${flourList(x.flours)}`), x.often && h('p', null, `How often: ${x.often}`)),
+    h('section', { className: 'panel' }, h('h2', null, 'How fast it works'), h('table', null, h('thead', null, h('tr', null, h('th', null, 'Starter'), h('th', null, 'Levain peaks'), h('th', null, 'Dough ferments'))), h('tbody', null, line(x.by.id === state.user.id ? x.name : `${x.name} (${x.by.name})`, p), x.by.id !== state.user.id && mine.map(([n, k]) => line(`${n} (yours)`, k)))),
+      h('p', null), h('small', null, 'Learned from logged bakes and adjusted for temperature, amounts and altitude. Average means the published times the calculator starts from. Until a starter has its own logged bakes, this uses all of its owner’s bakes.'))];
+}
+
+/** Saving someone's recipe as your own, either keeping its timing or its amounts. */
+function copyDialog(kind, x, name) {
+  const b = kind === 'bakes' ? { ...x, recipe: sharedRecipe(x.recipe ?? {}), actual: x.actual ?? {} } : null, made = b && asMade(b), from = b ? recipeFromBake(b).recipe : sharedRecipe(x);
+  const theirs = { pace: x.pace ?? noPace, altitudeFt: (b ?? { recipe: x }).recipe.altitudeFt, convection: made ? made.convection : x.convection };
+  const v = { starterId: state.starters.length === 1 ? state.starters[0].id : '', keep: 'timing', name }, choice = h('div'), who = x.by.name;
+  const clean = ({ name: n, mode, loaves, loafWeight, weightMode, bakeLoss, hydration, salt, saltAt, knead, folds, flours, mixins, weights, levain, goals, roomTempF, fermentTempF, proof, fridgeHours, riseTarget, oven, advanced, notes }) =>
+    Object.fromEntries(Object.entries({ mode, loaves, loafWeight, weightMode, bakeLoss, hydration, salt, saltAt, knead, folds, flours, mixins, weights, levain, goals, roomTempF, fermentTempF, proof, fridgeHours, riseTarget, oven, advanced, notes }).filter(([, y]) => y !== undefined));
+  const fit = () => adaptRecipe(from, theirs, { pace: learn(state.bakes, v.starterId || null), altitudeFt: state.settings.altitudeFt ?? 0, convection: Boolean(state.settings.convection) });
+  const theirLevain = () => from.mode === 'weights' ? fromWeights(from).levain : from.levain;
+  const draw = () => {
+    const a = fit(); if (!a) return choice.replaceChildren(h('p', { className: 'warn' }, 'This recipe is incomplete. You can save it, then fill in what’s missing.'));
+    const row = (t, k, l) => h('tr', null, h('td', null, t), h('td', null, dur(k.levainH)), h('td', null, dur(k.bulkH)), h('td', null, `${num(l.pct)}%, 1 : ${num(l.ratio)}`));
+    const before = theirLevain(), unsure = !a.known.theirs ? `${who} hasn’t logged enough to know how fast their starter is, so this is a rough guess.` : !a.known.mine ? 'You haven’t logged any bakes yet, so your starter is assumed to be average. Check the timing again once you have.' : '';
+    choice.replaceChildren(...[
+      a.changed ? h('p', null, `Your starter works at a different speed from ${who}’s, so the same amounts would take a different time.`) : h('p', null, `With your starter, this takes about as long as it does for ${who}, so the amounts stay the same.`),
+      a.changed && h('div', { className: 'scroll' }, h('table', null, h('thead', null, h('tr', null, h('th', null, ''), h('th', null, 'Levain peaks'), h('th', null, 'Bulk'), h('th', null, 'Levain, fed'))), h('tbody', null, row(`${who}’s`, a.theirs, before), row('Keep the timing', a.adapted, a.recipe.levain), row('Keep the amounts', a.sameAmounts, before)))),
+      a.changed && choices('With your starter', v, 'keep', [['timing', 'Keep the timing'], ['amounts', 'Keep the amounts']]),
+      a.changed && a.missed.length > 0 && h('p', { className: 'warn' }, 'Your starter can’t quite match that timing, so this is the closest it gets.'),
+      a.changed && a.recipe.levain.pct > 25 && h('p', { className: 'warn' }, `Keeping the timing takes ${num(a.recipe.levain.pct)}% levain, which makes a more sour, weaker dough.`),
+      unsure && h('p', { className: 'muted' }, unsure), from.mode === 'weights' && h('p', { className: 'muted' }, 'This recipe was entered as weights. Your copy uses percentages that make the same dough.'), a.oven && h('p', { className: 'muted' }, `The oven changes from ${ovenTemp(a.oven.from)} to ${ovenTemp(a.oven.to)} for your altitude.`)].filter(Boolean));
+  };
+  draw();
+  const box = h('dialog', { className: 'ask wide', 'aria-labelledby': 'copy-title', onclose: () => box.remove() }, h('form', { onsubmit: attempt(async e => {
+    e.preventDefault(); if (!v.name.trim()) return say('Give the recipe a name first.');
+    const a = fit(), r = clean(a ? a.recipe : from), keep = a?.changed && v.keep === 'amounts';
+    if (keep) { r.levain = { ...a.recipe.levain, ...theirLevain() }; r.goals = null; } // goal times would change the amounts again
+    const copy = await saveRecipe({ ...defaultRecipe(), ...r, id: uid(), name: v.name.trim(), starterId: v.starterId || null, from: { by: who, name } });
+    box.close(); openDraft(copy); say(`${copy.name} saved to your recipes.`);
+  }) }, h('h2', { id: 'copy-title' }, 'Save your own copy'), h('div', { className: 'fields wide' }, field('Name', v, 'name', { type: 'text', required: true }),
+    state.starters.length > 0 && select('Your starter', v, 'starterId', { '': 'Not chosen', ...Object.fromEntries(state.starters.map(s => [s.id, s.name])) }, draw)), h('p'), choice,
+    h('div', { className: 'row' }, h('button', { className: 'primary' }, 'Save copy'), h('button', { type: 'button', onclick: () => box.close() }, 'Cancel'))));
+  document.querySelector('main').append(box); box.showModal();
 }
 
 // --- What works -------------------------------------------------------------
@@ -1399,7 +1527,7 @@ function backupView() {
 function render() {
   const [, page = '', id, extra] = location.hash.split('/');
   refreshMenus = deselect = () => {};
-  const views = { '': calculatorView, recipes: recipesView, bakes: () => id ? bakeView(id) : bakesView(), starters: () => extra === 'calendar' ? feedingCalendarView(id) : id ? starterView(id) : startersView(), flours: () => id ? flourView(id, decodeURIComponent(extra ?? '')) : floursView(), insights: insightsView, backup: backupView, account: accountView };
+  const views = { '': calculatorView, recipes: recipesView, bakes: () => id ? bakeView(id) : bakesView(), starters: () => extra === 'calendar' ? feedingCalendarView(id) : id ? starterView(id) : startersView(), flours: () => id ? flourView(id, decodeURIComponent(extra ?? '')) : floursView(), community: () => id ? sharedView(id, extra) : communityView(), insights: insightsView, backup: backupView, account: accountView };
   main.replaceChildren(...(views[page] ?? calculatorView)().filter(Boolean));
   for (const a of document.querySelectorAll('nav a')) { if (a.hash.split('/')[1] === page) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); }
 }

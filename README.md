@@ -27,7 +27,7 @@ Needs Node 20 or newer. Run `npm install`, then `npm start`, and open http://loc
 
 The first person to open the page creates the administrator account, so do that right after installing. Administrators add other people on the Account page and give them a starting password. Nobody can sign up on their own.
 
-Each person sees only their own recipes, bakes, starters and flours. Whoever runs the server can reach the database and its backups, so let people know that.
+Each person sees only their own recipes, bakes, starters and flours, plus anything others choose to share. Whoever runs the server can reach the database and its backups, so let people know that.
 
 If an administrator forgets their password:
 
@@ -115,6 +115,12 @@ To teach the calculator how fast your levain is, log when you fed it and when yo
 ### Feeding reminders
 
 Set "Feed every" on a starter to see when it's next due. For a reminder, choose **Add to calendar** on the Starters page, pick how often and when to start, and add the repeating event to Apple Calendar or Outlook. For Google Calendar, import the downloaded file on a computer, or add your Google account to the iPhone's Calendar app and pick that calendar. Your calendar does the reminding, so the app doesn't need to be running. The event keeps its own schedule; change or delete it in your calendar.
+
+## Sharing with others on your server
+
+Recipes, bakes and starters are private until you open one and choose **Share**. Everyone with an account on your server can then see it under Community, including later changes, until you stop sharing. Nothing is visible without signing in. "See what they see" shows exactly what would be shared. Starter notes, feeding times and reminders are never shared. Administrators can stop something being shared. Restoring your own backup makes everything private again.
+
+Choose **Save a copy** on someone's recipe to make it your own. Starters work at different speeds, so the same amounts can take you longer or shorter than they took them. Keep the timing, and the app changes how much levain goes in and how it's fed to suit your starter. Or keep the amounts and let the timing change. An oven temperature is converted for your altitude. The same choice appears when you change the starter on any recipe.
 
 ## Flours
 

@@ -8,10 +8,11 @@ import nodemailer from 'nodemailer';
 import { zipSync, unzipSync } from 'fflate';
 import { feedingCalendar, scheduleError } from './public/calendar.js';
 import { OWNED, prepareAccounts, adoptRecords, createAccounts } from './accounts.js';
+import { createSharing } from './sharing.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // Pages are read from disk on every visit, but this code only at startup. After an update the two can disagree until a restart.
-const codeStamp = () => ['server.js', 'accounts.js', 'public/calendar.js'].map(f => { try { return fs.statSync(path.join(ROOT, f)).mtimeMs; } catch { return 0; } }).join();
+const codeStamp = () => ['server.js', 'accounts.js', 'sharing.js', 'public/calendar.js', 'public/calc.js'].map(f => { try { return fs.statSync(path.join(ROOT, f)).mtimeMs; } catch { return 0; } }).join();
 const STARTED_WITH = codeStamp();
 const DAY = 864e5, KEEP = 30, EMAIL_LIMIT = 18 * 1024 * 1024;
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -53,7 +54,7 @@ export function createApp(env = process.env) {
   db.pragma('journal_mode = WAL');
   db.exec(SCHEMA);
   db.transaction(() => { prepareAccounts(db); moveFlours(db); adoptRecords(db); })();
-  const accounts = createAccounts(db), photoLimit = (Number(env.PHOTO_LIMIT_MB) || 2000) * 1024 * 1024;
+  const accounts = createAccounts(db), sharing = createSharing(db), photoLimit = (Number(env.PHOTO_LIMIT_MB) || 2000) * 1024 * 1024;
 
   // Backup bookkeeping lives beside the database, so restoring a backup doesn't rewind it.
   const statusFile = path.join(dataDir, 'backup-status.json');
@@ -77,7 +78,7 @@ export function createApp(env = process.env) {
       if (userId) {
         for (const t of OWNED) { copy.prepare(`DELETE FROM ${t} WHERE user_id IS NOT ?`).run(userId); copy.exec(`UPDATE ${t} SET user_id = NULL`); }
         copy.prepare('DELETE FROM settings WHERE key <> ?').run(userId);
-        copy.exec("UPDATE settings SET key = 'app'; DROP TABLE users; DROP TABLE sessions; VACUUM"); // VACUUM also clears what was deleted
+        copy.exec("UPDATE settings SET key = 'app'; DROP TABLE users; DROP TABLE sessions; DROP TABLE shares; VACUUM"); // VACUUM also clears what was deleted
       }
       copy.close();
       return Buffer.from(zipSync({ 'sourdough.db': fs.readFileSync(tmp) }));
@@ -154,6 +155,7 @@ export function createApp(env = process.env) {
       db.transaction(() => {
         for (const t of OWNED) db.prepare(`DELETE FROM ${t} WHERE user_id = ?`).run(userId);
         db.prepare('DELETE FROM settings WHERE key = ?').run(userId);
+        sharing.forgetAll(userId); // what comes back may be older than what was shared, so it starts out private
         // If someone else here already has a record (a shared backup, say), this copy gets a new id everywhere it is mentioned.
         const fresh = new Map();
         for (const t of tables.filter(x => x !== 'settings')) for (const { id } of src.prepare(`SELECT id FROM ${t}`).iterate()) if (db.prepare(`SELECT 1 FROM ${t} WHERE id = ?`).get(id)) fresh.set(id, crypto.randomUUID());
@@ -255,7 +257,7 @@ export function createApp(env = process.env) {
         return send(200, {
           recipes: all('recipes'), starters: all('starters'), flours: all('flours'),
           bakes: all('bakes').map(b => ({ ...b, photos: photos.filter(p => p.bake_id === b.id).map(p => p.id) })),
-          settings: settings ? JSON.parse(settings.data) : {}, user: me, users: me.admin ? accounts.list() : null, backup: me.admin ? backupStatus() : null, restart: codeStamp() !== STARTED_WITH,
+          settings: settings ? JSON.parse(settings.data) : {}, shared: sharing.mine(me.id), user: me, users: me.admin ? accounts.list() : null, backup: me.admin ? backupStatus() : null, restart: codeStamp() !== STARTED_WITH,
         });
       }
       case 'PUT recipes/:id': case 'PUT bakes/:id': case 'PUT starters/:id': case 'PUT flours/:id': {
@@ -264,9 +266,9 @@ export function createApp(env = process.env) {
         if (!changes) throw new HttpError(404, 'Not found.');
         touch(); return send(200, { ok: true });
       }
-      case 'DELETE recipes/:id': case 'DELETE starters/:id': case 'DELETE flours/:id': db.prepare(`DELETE FROM ${kind} WHERE id = ? AND user_id = ?`).run(id, me.id); touch(); return send(200, { ok: true });
+      case 'DELETE recipes/:id': case 'DELETE starters/:id': case 'DELETE flours/:id': db.prepare(`DELETE FROM ${kind} WHERE id = ? AND user_id = ?`).run(id, me.id); sharing.forget(kind, id, me.id); touch(); return send(200, { ok: true });
       case 'DELETE bakes/:id':
-        db.transaction(() => { db.prepare('DELETE FROM photos WHERE bake_id = ? AND user_id = ?').run(id, me.id); db.prepare('DELETE FROM bakes WHERE id = ? AND user_id = ?').run(id, me.id); })();
+        db.transaction(() => { db.prepare('DELETE FROM photos WHERE bake_id = ? AND user_id = ?').run(id, me.id); db.prepare('DELETE FROM bakes WHERE id = ? AND user_id = ?').run(id, me.id); sharing.forget(kind, id, me.id); })();
         touch(); return send(200, { ok: true });
       case 'POST bakes/:id/photos': {
         const bytes = await body(req, 10 * 1024 * 1024);
@@ -279,10 +281,18 @@ export function createApp(env = process.env) {
       }
       case 'GET photos/:id': {
         const p = db.prepare('SELECT bytes FROM photos WHERE id = ? AND user_id = ?').get(id, me.id);
-        if (!p) throw new HttpError(404, 'Not found.');
+        if (!p) {
+          // Someone else's, from a bake they share. Not cached, so it's gone once they stop sharing.
+          const theirs = sharing.photo(id); if (!theirs) throw new HttpError(404, 'Not found.');
+          return send(200, theirs.bytes, { 'Content-Type': 'image/jpeg' });
+        }
         return send(200, p.bytes, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=31536000, immutable' });
       }
       case 'DELETE photos/:id': db.prepare('DELETE FROM photos WHERE id = ? AND user_id = ?').run(id, me.id); touch(); return send(200, { ok: true });
+      case 'GET shared': return send(200, sharing.list());
+      case 'GET recipes/:id/shared': case 'GET bakes/:id/shared': case 'GET starters/:id/shared': return send(200, sharing.view(kind, id, me.id));
+      case 'PUT recipes/:id/share': case 'PUT bakes/:id/share': case 'PUT starters/:id/share': sharing.share(kind, id, me.id); touch(); return send(200, { ok: true });
+      case 'DELETE recipes/:id/share': case 'DELETE bakes/:id/share': case 'DELETE starters/:id/share': sharing.unshare(kind, id, me); touch(); return send(200, { ok: true });
       case 'PUT settings': {
         // Merge, so a device with old settings on screen can't wipe out ones it doesn't know about.
         const patch = await jsonBody(req), row = db.prepare('SELECT data FROM settings WHERE key = ?').get(me.id);
