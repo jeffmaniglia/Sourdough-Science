@@ -8,7 +8,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/jeffmaniglia/Sourdough-Science/issues</Support>
   <Project>https://github.com/jeffmaniglia/Sourdough-Science</Project>
-  <Overview>Sourdough recipe calculator and bake tracker. Works out flour, water, levain and salt from baker's percentages or weights, predicts levain peak and bulk fermentation from temperature, and lays out a timeline for the day. Log what you really used, rate each bake, track starters and flours, and let recipes improve over time. Each person signs in to their own private data. Open the web page after installing to create the first account, which is the administrator.</Overview>
+  <Overview>Sourdough recipe calculator and bake tracker. Works out flour, water, levain and salt from baker's percentages or weights, predicts levain peak and bulk fermentation from temperature, and lays out a timeline for the day. Log what you really used, rate each bake, track starters and flours, and let recipes improve over time. Each person signs in to their own private data. After installing, open the container's log for the setup code, then open the web page to create the administrator account.</Overview>
   <Category>Productivity: Tools:Utilities</Category>
   <WebUI>http://[IP]:[PORT:3000]</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/jeffmaniglia/Sourdough-Science/main/templates/sourdough-calculator.xml</TemplateURL>
@@ -17,6 +17,8 @@
   <Config Name="Web page port" Target="3000" Default="3000" Mode="tcp" Description="Port for the web page. Change it if 3000 is already in use." Type="Port" Display="always" Required="true" Mask="false"/>
   <Config Name="Data" Target="/data" Default="/mnt/user/appdata/sourdough-calculator" Mode="rw" Description="The database, including photos. Best kept on a cache drive or pool." Type="Path" Display="always" Required="true" Mask="false"/>
   <Config Name="Backups" Target="/backups" Default="/mnt/user/appdata/sourdough-calculator-backups" Mode="rw" Description="Daily backups, newest 30 kept. Point this at a share on the array so it isn't on the same drive as the data." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="GitHub feedback token" Target="GITHUB_FEEDBACK_TOKEN" Default="" Mode="" Description="Optional. Posts what people send from the Feedback page as GitHub issues. The README explains how to make one." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="GitHub feedback repository" Target="GITHUB_FEEDBACK_REPO" Default="" Mode="" Description="Optional, as owner/name. Blank uses this app's own repository." Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="Photo limit per person (MB)" Target="PHOTO_LIMIT_MB" Default="2000" Mode="" Description="How much space each person's photos can use." Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="Email server" Target="SMTP_HOST" Default="" Mode="" Description="Optional, for emailed backups. For example smtp.gmail.com." Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="Email port" Target="SMTP_PORT" Default="587" Mode="" Description="Usually 587, or 465 for implicit TLS." Type="Variable" Display="advanced" Required="false" Mask="false"/>

@@ -8,6 +8,9 @@ services:
     environment:
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
+      GITHUB_FEEDBACK_TOKEN: ${GITHUB_FEEDBACK_TOKEN:-}
+      GITHUB_FEEDBACK_REPO: ${GITHUB_FEEDBACK_REPO:-}
+      SETUP_CODE: ${SETUP_CODE:-}
       PHOTO_LIMIT_MB: ${PHOTO_LIMIT_MB:-}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-}

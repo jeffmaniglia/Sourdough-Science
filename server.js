@@ -9,10 +9,12 @@ import { zipSync, unzipSync } from 'fflate';
 import { feedingCalendar, scheduleError } from './public/calendar.js';
 import { OWNED, prepareAccounts, adoptRecords, createAccounts } from './accounts.js';
 import { createSharing } from './sharing.js';
+import { createFeedback } from './feedback.js';
+import { newWord, plain } from './twostep.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // Pages are read from disk on every visit, but this code only at startup. After an update the two can disagree until a restart.
-const codeStamp = () => ['server.js', 'accounts.js', 'sharing.js', 'public/calendar.js', 'public/calc.js'].map(f => { try { return fs.statSync(path.join(ROOT, f)).mtimeMs; } catch { return 0; } }).join();
+const codeStamp = () => ['server.js', 'accounts.js', 'sharing.js', 'twostep.js', 'feedback.js', 'public/calendar.js', 'public/calc.js'].map(f => { try { return fs.statSync(path.join(ROOT, f)).mtimeMs; } catch { return 0; } }).join();
 const STARTED_WITH = codeStamp();
 const DAY = 864e5, KEEP = 30, EMAIL_LIMIT = 18 * 1024 * 1024;
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -44,7 +46,8 @@ export function loadEnv(file) {
   }
 }
 
-class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
+// need: what the page should ask for before trying again.
+class HttpError extends Error { constructor(status, message, need) { super(message); this.status = status; this.need = need; } }
 
 export function createApp(env = process.env) {
   const dataDir = path.resolve(ROOT, env.DATA_DIR || 'data');
@@ -54,7 +57,15 @@ export function createApp(env = process.env) {
   db.pragma('journal_mode = WAL');
   db.exec(SCHEMA);
   db.transaction(() => { prepareAccounts(db); moveFlours(db); adoptRecords(db); })();
-  const accounts = createAccounts(db), sharing = createSharing(db), photoLimit = (Number(env.PHOTO_LIMIT_MB) || 2000) * 1024 * 1024;
+  const accounts = createAccounts(db), sharing = createSharing(db), feedback = createFeedback(db, env), photoLimit = (Number(env.PHOTO_LIMIT_MB) || 2000) * 1024 * 1024;
+
+  // Needed to create the first account, so a stranger who finds a new server can't claim it.
+  const setupCode = env.SETUP_CODE?.trim() || newWord();
+  function checkSetupCode(typed) {
+    const right = accounts.oneTry('setup', 20), hash = v => crypto.createHash('sha256').update(plain(v)).digest();
+    if (!crypto.timingSafeEqual(hash(typed), hash(setupCode))) throw new HttpError(403, 'That setup code isn’t right. It’s in the app’s log.');
+    right();
+  }
 
   // Backup bookkeeping lives beside the database, so restoring a backup doesn't rewind it.
   const statusFile = path.join(dataDir, 'backup-status.json');
@@ -74,11 +85,13 @@ export function createApp(env = process.env) {
       await db.backup(tmp);
       const copy = new Database(tmp);
       copy.pragma('journal_mode = DELETE');
-      if (!withPhotos) copy.exec('DELETE FROM photos; VACUUM');
+      if (!withPhotos) copy.exec('DELETE FROM photos');
+      // Two-step keys work for anyone who has them, so they stay out of backups. Administrators set it up again after restoring a whole server.
+      copy.exec('UPDATE users SET totp = NULL, totp_pending = NULL, totp_last = NULL, recovery = NULL; VACUUM');
       if (userId) {
         for (const t of OWNED) { copy.prepare(`DELETE FROM ${t} WHERE user_id IS NOT ?`).run(userId); copy.exec(`UPDATE ${t} SET user_id = NULL`); }
         copy.prepare('DELETE FROM settings WHERE key <> ?').run(userId);
-        copy.exec("UPDATE settings SET key = 'app'; DROP TABLE users; DROP TABLE sessions; DROP TABLE shares; VACUUM"); // VACUUM also clears what was deleted
+        copy.exec("UPDATE settings SET key = 'app'; DROP TABLE users; DROP TABLE sessions; DROP TABLE shares; DROP TABLE feedback; VACUUM"); // VACUUM also clears what was deleted
       }
       copy.close();
       return Buffer.from(zipSync({ 'sourdough.db': fs.readFileSync(tmp) }));
@@ -220,26 +233,38 @@ export function createApp(env = process.env) {
     }
 
     const [, , kind, id, sub] = pathname.split('/');
-    const named = ['run', 'full'].includes(id);
+    const named = ['run', 'full', 'start', 'confirm', 'unlock', 'check'].includes(id);
     if (id && !named && !UUID.test(id)) throw new HttpError(400, 'Bad id.');
     const route = `${method} ${kind}${id ? (named ? '/' + id : '/:id') : ''}${sub ? '/' + sub : ''}`;
-    const signIn = user => send(200, { user }, { 'Set-Cookie': cookie(req, accounts.startSession(user.id)) });
+    const signIn = (user, unlocked) => send(200, { user }, { 'Set-Cookie': cookie(req, accounts.startSession(user.id, unlocked)) });
     const session = accounts.fromToken(tokenOf(req)), me = session?.user;
     switch (route) { // open to anyone
       case 'GET health': return send(200, { ok: true });
       case 'GET session': return send(200, { user: me ?? null, setup: !accounts.count() });
-      case 'POST setup': return signIn(await accounts.create(await jsonBody(req), { first: true }));
-      case 'POST login': return signIn(await accounts.login(await jsonBody(req), req.socket.remoteAddress));
+      case 'POST setup': { const { code, ...who } = await jsonBody(req); if (!accounts.count()) checkSetupCode(code); return signIn(await accounts.create(who, { first: true })); }
+      case 'POST login': { const { user, unlocked, needCode } = await accounts.login(await jsonBody(req), req.socket.remoteAddress); return needCode ? send(200, { needCode }) : signIn(user, unlocked); }
       case 'POST logout': accounts.endSession(tokenOf(req)); return send(200, { ok: true }, { 'Set-Cookie': cookie(req, { token: '', maxAge: 0 }) });
     }
     if (!me) throw new HttpError(401, 'Sign in to continue.');
     if (session.renew) res.setHeader('Set-Cookie', cookie(req, session.renew));
-    if ((kind === 'users' || ['POST backup/run', 'GET backup/full'].includes(route)) && !me.admin) throw new HttpError(403, 'Only an administrator can do that.');
+    const guarded = kind === 'users' || ['GET backup/full', 'POST twostep/check'].includes(route);
+    if ((guarded || kind === 'twostep' || route === 'POST backup/run') && !me.admin) throw new HttpError(403, 'Only an administrator can do that.');
+    if (guarded && !me.twoStep) throw new HttpError(403, 'Turn on two-step sign-in on the Account page first.', 'setup');
+    // Replacing the key needs a code from the current one.
+    if ((guarded || (route === 'POST twostep/start' && me.twoStep)) && !session.unlocked) throw new HttpError(403, 'Enter a code from your authenticator app to continue.', 'code');
     switch (route) {
       case 'PUT password': {
         const { current, next } = await jsonBody(req);
         await accounts.setPassword(me.id, next, current ?? ''); touch(); return signIn(me);
       }
+      case 'POST twostep/check': return send(200, { ok: true });
+      case 'POST twostep/start': return send(200, await accounts.twoStepStart(me.id, (await jsonBody(req)).password));
+      case 'POST twostep/confirm': { const codes = accounts.twoStepConfirm(tokenOf(req), me.id, (await jsonBody(req)).code); return send(200, { codes }); }
+      case 'POST twostep/unlock':
+        if (!me.twoStep) throw new HttpError(403, 'Turn on two-step sign-in on the Account page first.', 'setup');
+        accounts.unlock(tokenOf(req), me.id, (await jsonBody(req)).code); return send(200, { ok: true });
+      case 'GET feedback': return send(200, feedback.list(me));
+      case 'POST feedback': { const sent = await feedback.send(me.id, await jsonBody(req)); touch(); return send(200, sent); }
       case 'POST users': { const user = await accounts.create(await jsonBody(req)); touch(); return send(200, { user }); }
       case 'PUT users/:id': {
         const { password, name, admin } = await jsonBody(req);
@@ -318,11 +343,11 @@ export function createApp(env = process.env) {
     if (!e.status) console.error(e);
     if (res.headersSent) return res.destroy();
     res.writeHead(e.status || 500, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: e.status ? e.message : 'Something went wrong on the server.' }));
+    res.end(JSON.stringify({ error: e.status ? e.message : 'Something went wrong on the server.', need: e.need }));
   }));
-  const timer = setInterval(() => runBackup(false), 36e5);
+  const timer = setInterval(() => { runBackup(false); feedback.flush(); }, 36e5);
   timer.unref();
-  return { server, accounts, runBackup, close: () => new Promise(r => { clearInterval(timer); if (!server.listening) { db.close(); return r(); } server.close(() => { db.close(); r(); }); server.closeAllConnections(); }) };
+  return { server, accounts, setupCode, runBackup, close: () => new Promise(r => { clearInterval(timer); if (!server.listening) { db.close(); return r(); } server.close(() => { db.close(); r(); }); server.closeAllConnections(); }) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -331,7 +356,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const app = createApp();
   app.server.listen(port, host, () => {
     console.log(`Sourdough calculator: http://localhost:${port}`);
-    if (!app.accounts.count()) console.log('Open it in a browser to create the first account, which becomes the administrator.');
+    if (!app.accounts.count()) console.log(`Open it in a browser to create the first account, which becomes the administrator.\nSetup code: ${app.setupCode}`);
     if (process.env.APP_PASSWORD) console.warn('APP_PASSWORD is no longer used, because everyone now signs in with their own account. You can remove it.');
     app.runBackup(false);
   });

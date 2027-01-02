@@ -13,7 +13,8 @@
   "dependencies": {
     "better-sqlite3": "12.4.1",
     "fflate": "^0.8.4",
-    "nodemailer": "^11.4.1"
+    "nodemailer": "^11.4.1",
+    "qrcode-generator": "2.0.4"
   },
   "description": "Self-hosted sourdough recipe calculator and bake tracker",
   "license": "MIT"

@@ -25,7 +25,21 @@ Needs Node 20 or newer. Run `npm install`, then `npm start`, and open http://loc
 
 ## First use and accounts
 
-The first person to open the page creates the administrator account, so do that right after installing. Administrators add other people on the Account page and give them a starting password. Nobody can sign up on their own.
+The first account is the administrator. Creating it needs a setup code, which is in the app's log: on Unraid, click the container's icon and choose **Logs**; elsewhere, run `docker logs <name>`. The code changes each time the app starts, until the account exists. To choose your own, set `SETUP_CODE`.
+
+Only administrators can create accounts. They add people on the Account page and give them a starting password, which the person can change later. Nobody can sign up on their own.
+
+### Two-step sign-in for administrators
+
+An administrator has to turn on two-step sign-in on the Account page before managing people or downloading the server backup. After that, signing in takes a password and a code from an authenticator app. Those tools also lock again after 15 minutes, so a phone or computer left signed in can't be used to change accounts. Administrator passwords need at least 12 characters.
+
+Save the recovery codes you're shown. If you lose both your phone and the codes:
+
+```
+docker exec -it Sourdough-Calculator node manage.js reset-two-step <username>
+```
+
+Two-step keys are left out of backups, so after restoring a whole server, administrators sign in with their password and set it up again.
 
 Each person sees only their own recipes, bakes, starters and flours, plus anything others choose to share. Whoever runs the server can reach the database and its backups, so let people know that.
 
@@ -39,7 +53,7 @@ Use your container's name. Without Docker, run `node manage.js reset-password <u
 
 ## Access from outside your home
 
-Don't forward the port on your router: the app itself speaks plain HTTP, so passwords would travel unencrypted. Use a VPN such as Tailscale, or put it behind something that adds HTTPS, such as Cloudflare Tunnel, Nginx Proxy Manager or SWAG. Create the administrator account before making it reachable.
+Don't forward the port on your router: the app itself speaks plain HTTP, so passwords would travel unencrypted. Use a VPN such as Tailscale, or put it behind something that adds HTTPS, such as Cloudflare Tunnel, Nginx Proxy Manager or SWAG. Create the administrator account and turn on two-step sign-in before making it reachable.
 
 ## Backups
 
@@ -52,7 +66,17 @@ Backups aren't encrypted. They contain everyone's data, and passwords only as sa
 
 ## Feedback
 
-Please report bugs and ideas at https://github.com/jeffmaniglia/Sourdough-Science/issues.
+Please report bugs and ideas at https://github.com/jeffmaniglia/Sourdough-Science/issues, or from the app's Feedback page.
+
+### Posting feedback to GitHub
+
+With a GitHub token, people can send feedback without a GitHub account, and each message becomes an issue. Without one, the Feedback page sends them to GitHub to post it themselves.
+
+1. On GitHub, go to Settings > Developer settings > Personal access tokens > **Fine-grained tokens**, and generate one.
+2. Under Repository access, choose **Only select repositories** and pick the one to post to. Under Permissions, set **Issues** to **Read and write**. Leave everything else off.
+3. Put the token in `GITHUB_FEEDBACK_TOKEN` and restart the app. To post to a repository other than this one, set `GITHUB_FEEDBACK_REPO` to `owner/name`.
+
+Issues appear under the account that made the token, and are public if the repository is. The sender's name is never posted, but administrators can see who sent what on the Feedback page. If GitHub can't be reached, or the token has expired, feedback is kept and tried again every hour. Each person can send 10 a day.
 
 ## How it calculates
 

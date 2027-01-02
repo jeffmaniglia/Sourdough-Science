@@ -7,22 +7,30 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
 import { zipSync, unzipSync } from 'fflate';
+import http from 'node:http';
 import { createApp } from '../server.js';
+import { codeAt, stepNow } from '../twostep.js';
+import { issueFrom } from '../feedback.js';
 
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'sourdough-'));
 const cookieOf = r => r.headers.get('set-cookie')?.split(';')[0];
 const PW = 'a-long-password';
-/** Starts a server with one administrator signed in. setup: false leaves it untouched. */
-async function start(t, env = {}, { setup = true, dir = tempDir() } = {}) {
+/** Starts a server with one administrator signed in, with two-step sign-in on. setup: false leaves it untouched, twoStep: false leaves that off. */
+async function start(t, env = {}, { setup = true, twoStep = true, dir = tempDir() } = {}) {
   const app = createApp({ DATA_DIR: path.join(dir, 'data'), BACKUP_DIR: path.join(dir, 'backups'), ...env });
   await new Promise(r => app.server.listen(0, '127.0.0.1', r));
   t.after(async () => { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${app.server.address().port}`;
   const as = cookie => (m, p, body, headers) => fetch(base + '/api/' + p, { method: m, body: body && !Buffer.isBuffer(body) ? JSON.stringify(body) : body, headers: { ...(cookie && { cookie }), ...headers } });
   const anyone = as(), signIn = async (username, password = PW) => as(cookieOf(await anyone('POST', 'login', { username, password })));
-  const call = setup ? as(cookieOf(await anyone('POST', 'setup', { name: 'Ada', username: 'ada', password: PW }))) : anyone;
+  const call = setup ? as(cookieOf(await anyone('POST', 'setup', { code: app.setupCode, name: 'Ada', username: 'ada', password: PW }))) : anyone;
+  let secret, codes; if (setup && twoStep) ({ secret, codes } = await turnOn(call));
   const addPerson = async username => { const r = await call('POST', 'users', { name: username, username, password: PW }); return { id: (await r.json()).user.id, call: await signIn(username) }; };
-  return { dir, base, app, call, anyone, as, signIn, addPerson };
+  return { dir, base, app, call, anyone, as, signIn, addPerson, secret, codes };
+}
+async function turnOn(call) {
+  const { secret } = await (await call('POST', 'twostep/start', { password: PW })).json(), r = await call('POST', 'twostep/confirm', { code: codeAt(secret, stepNow()) });
+  assert.equal(r.status, 200); return { secret, codes: (await r.json()).codes };
 }
 const id = () => crypto.randomUUID();
 const jpeg = Buffer.from([0xff, 0xd8, 1, 2, 3]);
@@ -179,18 +187,18 @@ test('records from before accounts go to the first administrator', async t => {
   old.exec('CREATE TABLE recipes(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE bakes(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE photos(id TEXT PRIMARY KEY, bake_id TEXT NOT NULL, bytes BLOB NOT NULL); CREATE TABLE settings(key TEXT PRIMARY KEY, data TEXT NOT NULL)');
   old.prepare('INSERT INTO recipes VALUES(?, ?)').run(r, '{"name":"Old loaf"}'); old.prepare('INSERT INTO bakes VALUES(?, ?)').run(b, '{"date":"2026-01-01"}'); old.prepare('INSERT INTO photos VALUES(?, ?, ?)').run(p, b, jpeg);
   old.prepare("INSERT INTO settings VALUES('app', ?)").run(JSON.stringify({ unit: 'C', flours: [{ id: f, name: 'Mill', type: 'bread', protein: 12 }] })); old.close();
-  const { anyone, signIn, as } = await start(t, {}, { setup: false, dir });
+  const { app, anyone, signIn, as } = await start(t, {}, { setup: false, dir }), code = app.setupCode;
   assert.deepEqual(await (await anyone('GET', 'session')).json(), { user: null, setup: true });
-  for (const bad of [{ name: 'A', username: 'a b', password: PW }, { name: 'A', username: 'ada', password: 'short' }, { username: 'ada', password: PW }]) assert.equal((await anyone('POST', 'setup', bad)).status, 400);
-  const made = await anyone('POST', 'setup', { name: 'Ada', username: 'Ada', password: PW }), call = as(cookieOf(made));
+  for (const bad of [{ name: 'A', username: 'a b', password: PW }, { name: 'A', username: 'ada', password: 'short' }, { username: 'ada', password: PW }]) assert.equal((await anyone('POST', 'setup', { ...bad, code })).status, 400);
+  const made = await anyone('POST', 'setup', { code, name: 'Ada', username: 'Ada', password: PW }), call = as(cookieOf(made));
   const s = await (await call('GET', 'state')).json(); assert.deepEqual([s.recipes[0].name, s.bakes[0].photos, s.flours[0].name, s.settings, s.user.admin], ['Old loaf', [p], 'Mill', { unit: 'C' }, true]);
-  await call('POST', 'users', { name: 'Bo', username: 'bo', password: PW });
+  await turnOn(call); await call('POST', 'users', { name: 'Bo', username: 'bo', password: PW });
   assert.equal((await (await (await signIn('bo'))('GET', 'state')).json()).recipes.length, 0);
 });
 
 test('accounts: sign in, passwords, administrators and deleting', async t => {
-  const { call, anyone, signIn, addPerson } = await start(t), bo = await addPerson('bo'), me = (await (await call('GET', 'state')).json()).user.id, ok = async c => (await c('GET', 'state')).status === 200;
-  const login = await anyone('POST', 'login', { username: 'ADA', password: PW }, { 'X-Forwarded-Proto': 'https' });
+  const { call, anyone, signIn, addPerson, secret } = await start(t), bo = await addPerson('bo'), me = (await (await call('GET', 'state')).json()).user.id, ok = async c => (await c('GET', 'state')).status === 200;
+  const login = await anyone('POST', 'login', { username: 'ADA', password: PW, code: codeAt(secret, stepNow() + 1) }, { 'X-Forwarded-Proto': 'https' });
   assert.match(login.headers.get('set-cookie'), /HttpOnly; SameSite=Lax.*Secure/);
   assert.equal((await call('POST', 'users', { name: 'x', username: 'BO', password: PW })).status, 409);
   const phone = await signIn('bo');
@@ -277,4 +285,86 @@ test('sharing ends with the record, the account or a restore, and stays out of p
   await share(); await bo.call('DELETE', `starters/${s}`); assert.deepEqual(await count(), [1, 1, 0]); await bo.call('PUT', `starters/${s}`, { name: 'Again' }); assert.deepEqual(await count(), [1, 1, 0]);
   await bo.call('DELETE', `bakes/${b}`); assert.deepEqual(await count(), [1, 0, 0]);
   await call('DELETE', `users/${bo.id}`); assert.deepEqual(await count(), [0, 0, 0]);
+});
+
+test('the first account needs the setup code', async t => {
+  const { app, anyone } = await start(t, {}, { setup: false }), who = { name: 'Eve', username: 'eve', password: PW };
+  for (const code of [undefined, '', 'WRONG-CODES', 5]) assert.equal((await anyone('POST', 'setup', { ...who, code })).status, 403);
+  assert.equal((await anyone('POST', 'setup', { ...who, password: 'only8chr', code: app.setupCode })).status, 400);
+  assert.equal((await anyone('POST', 'setup', { ...who, code: app.setupCode.toLowerCase().replace('-', ' ') })).status, 200);
+  assert.equal((await anyone('POST', 'setup', { ...who, username: 'two', code: app.setupCode })).status, 403);
+  const other = await start(t, { SETUP_CODE: 'mine' }, { setup: false });
+  const tries = []; for (let i = 0; i < 21; i++) tries.push((await other.anyone('POST', 'setup', { ...who, code: 'guess' + i })).status);
+  assert.deepEqual([tries[0], tries[19], tries[20]], [403, 403, 429]); assert.equal(other.app.setupCode, 'mine');
+});
+
+test('two-step codes match the published examples', () => {
+  const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'; // RFC 6238, last 6 digits
+  for (const [at, code] of [[59, '287082'], [1111111109, '081804'], [1234567890, '005924'], [2000000000, '279037'], [20000000000, '353130']]) assert.equal(codeAt(secret, Math.floor(at / 30)), code);
+});
+
+test('administrator tools need two-step sign-in and a recent code', async t => {
+  const { call, anyone, as, app, dir } = await start(t, {}, { twoStep: false }), add = c => c('POST', 'users', { name: 'Bo', username: 'bo', password: PW }), need = async r => { r = await r; return [r.status, (await r.json()).need]; };
+  assert.deepEqual(await need(add(call)), [403, 'setup']); assert.deepEqual(await need(call('GET', 'backup/full')), [403, 'setup']); assert.equal((await call('GET', 'state')).status, 200);
+  assert.equal((await call('POST', 'twostep/start', { password: 'wrong' })).status, 400); assert.equal((await call('POST', 'twostep/confirm', { code: '000000' })).status, 400);
+  const { secret, codes } = await turnOn(call); assert.equal(codes.length, 8); assert.equal((await add(call)).status, 200);
+  // Signing in
+  const login = { username: 'ada', password: PW }, first = await anyone('POST', 'login', login);
+  assert.deepEqual([await first.json(), cookieOf(first)], [{ needCode: true }, undefined]);
+  assert.equal((await anyone('POST', 'login', { ...login, password: 'x', code: codes[0] })).status, 401);
+  assert.equal((await anyone('POST', 'login', { ...login, code: codeAt(secret, stepNow() - 5) })).status, 400);
+  const code = codeAt(secret, stepNow() + 1), phone = as(cookieOf(await anyone('POST', 'login', { ...login, code })));
+  assert.equal((await phone('GET', 'backup/full')).status, 200); assert.equal((await anyone('POST', 'login', { ...login, code })).status, 400, 'a code works once');
+  assert.ok(cookieOf(await anyone('POST', 'login', { ...login, code: codes[0].toLowerCase() }))); assert.equal((await anyone('POST', 'login', { ...login, code: codes[0] })).status, 400, 'a recovery code works once');
+  // Locks again after a while
+  const db = new Database(path.join(dir, 'data', 'sourdough.db')); db.prepare('UPDATE sessions SET unlocked = ?').run(Date.now() - 1);
+  assert.deepEqual(await need(phone('GET', 'backup/full')), [403, 'code']); assert.deepEqual(await need(phone('POST', 'twostep/start', { password: PW })), [403, 'code']);
+  assert.equal((await phone('PUT', `recipes/${id()}`, { name: 'x' })).status, 200, 'baking carries on');
+  assert.equal((await phone('POST', 'twostep/unlock', { code: 'nope' })).status, 400); assert.equal((await phone('POST', 'twostep/unlock', { code: codes[1] })).status, 200);
+  assert.equal((await phone('GET', 'backup/full')).status, 200); assert.deepEqual(await need(call('GET', 'backup/full')), [403, 'code'], 'only that device');
+  // Never shown, and never in a backup
+  const raw = Buffer.from(unzipSync(Buffer.from(await (await phone('GET', 'backup/full')).arrayBuffer()))['sourdough.db']); assert.ok(!raw.includes(secret)); assert.ok(!(await (await phone('GET', 'state')).text()).includes(secret));
+  // Other people can't use any of it
+  const bo = as(cookieOf(await anyone('POST', 'login', { username: 'bo', password: PW }))), boId = (await json(bo('GET', 'state'))).user.id;
+  for (const p of ['start', 'confirm', 'unlock', 'check']) assert.equal((await bo('POST', `twostep/${p}`, { password: PW, code: '1' })).status, 403);
+  // A new administrator sets up their own, and it goes when they stop being one
+  await phone('PUT', `users/${boId}`, { admin: true }); assert.deepEqual(await need(bo('POST', 'twostep/check', {})), [403, 'setup']); await turnOn(bo); assert.equal((await bo('POST', 'twostep/check', {})).status, 200);
+  await phone('PUT', `users/${boId}`, { admin: false }); assert.equal((await bo('POST', 'twostep/check', {})).status, 403); assert.ok(cookieOf(await anyone('POST', 'login', { username: 'bo', password: PW })));
+  assert.equal((await phone('POST', 'users', { name: 'C', username: 'cy', password: 'only8chr', admin: true })).status, 400); assert.equal((await phone('POST', 'users', { name: 'C', username: 'cy', password: 'only8chr' })).status, 200);
+  // Guessing
+  const me = app.accounts.find('ada').id, tries = []; for (let i = 0; i < 11; i++) tries.push((await phone('POST', 'twostep/unlock', { code: 'guess' + i })).status); assert.deepEqual([tries[9], tries[10]], [400, 429]);
+  app.accounts.twoStepOff(me); assert.ok(cookieOf(await anyone('POST', 'login', login))); db.close();
+});
+
+async function github(t) {
+  const seen = []; let status = 201;
+  const s = http.createServer(async (req, res) => { let b = ''; for await (const c of req) b += c; seen.push({ url: req.url, auth: req.headers.authorization, ...JSON.parse(b) }); res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ number: seen.length, html_url: `https://github.com/o/r/issues/${seen.length}` })); });
+  await new Promise(r => s.listen(0, '127.0.0.1', r)); t.after(() => { s.closeAllConnections(); s.close(); });
+  return { seen, answer: n => { status = n; }, env: { GITHUB_API_URL: `http://127.0.0.1:${s.address().port}`, GITHUB_FEEDBACK_TOKEN: 'SECRET-TOKEN', GITHUB_FEEDBACK_REPO: 'o/r' } };
+}
+test('feedback becomes a GitHub issue without the sender’s name', async t => {
+  const gh = await github(t), { call, addPerson, anyone } = await start(t, gh.env), bo = await addPerson('bobby'), send = (c, text, kind = 'problem') => c('POST', 'feedback', { kind, text });
+  assert.equal((await send(anyone, 'hello there')).status, 401);
+  assert.deepEqual(await json(send(bo.call, 'The timer is wrong\n\nAsk @someone')), { posted: true });
+  const [issue] = gh.seen; assert.deepEqual([issue.url, issue.auth, issue.title, issue.labels], ['/repos/o/r/issues', 'Bearer SECRET-TOKEN', 'Problem: The timer is wrong', ['bug']]);
+  assert.ok(!/bobby/i.test(JSON.stringify(issue))); assert.ok(!issue.body.includes('@someone'));
+  for (const [text, kind] of [['hi'], ['x'.repeat(5001)], ['long enough', 'constructor'], [{}]]) assert.equal((await send(bo.call, text, kind)).status, 400);
+  const his = await json(bo.call('GET', 'feedback')), hers = await json(call('GET', 'feedback')); assert.ok(!JSON.stringify([his, hers]).includes('SECRET-TOKEN'));
+  assert.deepEqual([his.items.length, his.items[0].url, his.items[0].by, hers.items[0].by], [1, 'https://github.com/o/r/issues/1', null, 'bobby']);
+  // GitHub refuses: it's kept, others can't see it, and it goes out with the next one
+  gh.answer(401); assert.deepEqual(await json(send(call, 'Please add scones', 'idea')), { posted: false });
+  const waiting = await json(call('GET', 'feedback')); assert.match(waiting.error, /token/); assert.equal(waiting.items[0].url, null);
+  assert.deepEqual([(await json(bo.call('GET', 'feedback'))).items.length, (await json(bo.call('GET', 'feedback'))).error], [1, null]);
+  gh.answer(201); await send(call, 'And muffins', 'idea'); assert.deepEqual(gh.seen.slice(-2).map(x => x.title), ['Idea: Please add scones', 'Idea: And muffins']);
+  for (let i = 0; i < 9; i++) assert.equal((await send(bo.call, 'again and again')).status, 200); assert.equal((await send(bo.call, 'again and again')).status, 429);
+  const mine = Buffer.from(unzipSync(Buffer.from(await (await call('GET', 'backup')).arrayBuffer()))['sourdough.db']); assert.ok(!mine.includes('again and again'));
+  await call('DELETE', `users/${bo.id}`); assert.equal((await json(call('GET', 'feedback'))).items.length, 2);
+});
+test('feedback is off without a token, and titles stay short', async t => {
+  const { call } = await start(t); assert.equal((await call('POST', 'feedback', { kind: 'idea', text: 'hello there' })).status, 400); assert.equal((await json(call('GET', 'feedback'))).on, false);
+  const { title } = issueFrom({ kind: 'other', text: 'word '.repeat(60) }); assert.ok(title.length < 95 && title.endsWith('word…')); assert.ok(!('labels' in issueFrom({ kind: 'other', text: 'hello' })));
+});
+test('the Docker image gets every file the server needs', () => {
+  const read = f => fs.readFileSync(new URL('../' + f, import.meta.url), 'utf8'), copied = read('Dockerfile').match(/^COPY (server\.js.*) \.\/\s*$/m)[1].split(' '), allowed = read('.dockerignore').split(/\r?\n/);
+  for (const f of copied) { assert.ok(allowed.includes('!' + f), `${f} in .dockerignore`); for (const [, x] of read(f).matchAll(/from '\.\/([\w-]+\.js)'/g)) assert.ok(copied.includes(x), `${x} in Dockerfile`); }
 });
