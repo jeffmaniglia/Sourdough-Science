@@ -4,6 +4,8 @@
 !server.js
 !accounts.js
 !sharing.js
+!twostep.js
+!feedback.js
 !manage.js
 !docker-entrypoint.sh
 !public

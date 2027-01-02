@@ -56,10 +56,24 @@ async function api(method, path, body, raw) {
   catch { throw new Error('Can’t reach the server. Check that the app is still running.'); }
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && state.user) { state.user = null; visit++; refreshBake = refreshMenus = () => {}; signInView(); }
-  if (!res.ok) throw new Error(data.error || 'The server could not complete that.');
+  if (!res.ok) throw Object.assign(new Error(data.error || 'The server could not complete that.'), { need: data.need });
   return data;
 }
-const attempt = fn => async e => { try { await fn(e); } catch (err) { say(err.message, true); } };
+const attempt = fn => async e => { try { await fn(e); } catch (err) { if (!err.cancelled) say(err.message, true); } };
+/** Runs something only an administrator can do, asking for a code first if the tools have locked again. */
+async function asAdmin(fn) {
+  try { return await fn(); } catch (e) { if (e.need !== 'code') throw e; }
+  await new Promise((done, stop) => {
+    const f = { code: '' }, wrong = h('p', { className: 'error', role: 'alert' }); let ok = false;
+    const box = h('dialog', { className: 'ask', 'aria-labelledby': 'code-title', onclose: () => { box.remove(); if (ok) done(); else stop(Object.assign(new Error('Cancelled'), { cancelled: true })); } },
+      h('form', { onsubmit: async e => { e.preventDefault(); try { await api('POST', 'twostep/unlock', f); ok = true; box.close(); } catch (err) { wrong.textContent = err.message; } } },
+        h('h2', { id: 'code-title' }, 'Confirm it’s you'), h('p', null, 'Administrator tools lock after 15 minutes. Enter a code from your authenticator app to open them again.'), codeField(f), wrong,
+        h('div', { className: 'row' }, h('button', { className: 'primary' }, 'Continue'), h('button', { type: 'button', onclick: () => box.close() }, 'Cancel'))));
+    document.querySelector('main').append(box); box.showModal();
+  });
+  return fn();
+}
+const codeField = (f, hint = 'Or one of your recovery codes') => field('Code', f, 'code', { type: 'text', autocomplete: 'one-time-code', autocapitalize: 'none', spellcheck: false, required: true, hint });
 let settingsTimer;
 function saveSettings() {
   clearTimeout(settingsTimer);
@@ -1449,18 +1463,20 @@ function feedingCalendarView(id) {
 // --- Accounts ---------------------------------------------------------------
 async function signInView() {
   document.querySelector('nav').hidden = true;
-  const { setup } = await api('GET', 'session'), f = { name: '', username: '', password: '' };
+  const { setup } = await api('GET', 'session'), f = { name: '', username: '', password: '', code: '' }, step = h('div');
   const go = attempt(async e => {
     e.preventDefault();
-    await api('POST', setup ? 'setup' : 'login', setup ? f : { username: f.username, password: f.password });
-    await load(); render(); main.focus({ preventScroll: true });
+    const { needCode } = await api('POST', setup ? 'setup' : 'login', setup ? f : { username: f.username, password: f.password, code: f.code });
+    if (needCode) { f.code = ''; step.replaceChildren(h('p', null), codeField(f, 'From your authenticator app, or one of your recovery codes')); return step.querySelector('input').focus(); }
+    say(''); await load(); render(); main.focus({ preventScroll: true });
   });
   main.replaceChildren(h('form', { className: 'sign-in', onsubmit: go }, h('section', { className: 'panel' },
     h('h1', null, setup ? 'Welcome' : 'Sign in'),
     setup && h('p', { className: 'muted' }, 'Create the first account. It’s the administrator, and can add accounts for other people.'),
+    setup && field('Setup code', f, 'code', { type: 'text', autocomplete: 'off', autocapitalize: 'none', spellcheck: false, required: true, hint: 'It’s in the app’s log. On Unraid, click the container’s icon and choose Logs.' }),
     setup && field('Your name', f, 'name', { type: 'text', autocomplete: 'name', required: true }),
     field('Username', f, 'username', { type: 'text', autocomplete: 'username', autocapitalize: 'none', spellcheck: false, required: true }),
-    field('Password', f, 'password', { type: 'password', autocomplete: setup ? 'new-password' : 'current-password', required: true, hint: setup ? 'At least 8 characters' : null }),
+    field('Password', f, 'password', { type: 'password', autocomplete: setup ? 'new-password' : 'current-password', required: true, hint: setup ? 'At least 12 characters' : null }), step,
     h('button', { className: 'primary' }, setup ? 'Create account' : 'Sign in'),
     !setup && h('p', { className: 'muted' }, 'Forgot your password? Ask whoever runs this server to reset it.'))));
 }
@@ -1478,17 +1494,64 @@ function accountView() {
     h('form', { className: 'panel', onsubmit: change }, h('h2', null, 'Change your password'),
       h('div', { className: 'fields wide' }, password('Current password', pw, 'current', 'current-password'), password('New password', pw, 'next', 'new-password')),
       h('p', null), h('button', null, 'Change password')),
-    me.admin && h('section', { className: 'panel' }, h('h2', null, 'People'), h('p', { className: 'muted' }, 'Everyone has their own recipes, bakes, starters and flours, and can’t see anyone else’s. Your backups include everyone’s data.'),
-      h('ul', { className: 'mine' }, state.users.map(u => h('li', null, h('span', null, h('strong', null, u.name), h('small', null, ` ${u.username}${u.admin ? ', administrator' : ''}`)),
+    me.admin && twoStepPanel(me),
+    me.admin && me.twoStep && h('section', { className: 'panel' }, h('h2', null, 'People'), h('p', { className: 'muted' }, 'Everyone has their own recipes, bakes, starters and flours, and can’t see anyone else’s. Your backups include everyone’s data.'),
+      h('ul', { className: 'mine' }, state.users.map(u => h('li', null, h('span', null, h('strong', null, u.name), h('small', null, ` ${u.username}${u.admin ? `, administrator${u.twoStep ? '' : ', two-step sign-in not set up'}` : ''}`)),
         u.id !== me.id && [
-          h('button', { 'aria-label': `Reset password for ${u.name}`, onclick: attempt(async () => { const next = prompt(`New password for ${u.name}, at least 8 characters:`); if (next == null) return; await api('PUT', `users/${u.id}`, { password: next }); say(`Password changed for ${u.name}.`); }) }, 'Reset password'),
-          h('button', { 'aria-label': `${u.admin ? 'Remove administrator from' : 'Make administrator:'} ${u.name}`, onclick: attempt(async () => { await api('PUT', `users/${u.id}`, { admin: !u.admin }); await people(); }) }, u.admin ? 'Remove admin' : 'Make admin'),
-          h('button', { className: 'danger', 'aria-label': `Delete ${u.name}`, onclick: attempt(async () => { if (!confirm(`Delete ${u.name}’s account and everything they’ve saved?`)) return; await api('DELETE', `users/${u.id}`); await people(); say(`${u.name} deleted.`); }) }, 'Delete')]))),
-      h('form', { onsubmit: attempt(async e => { e.preventDefault(); const { user } = await api('POST', 'users', add); await people(); say(`${user.name} added. Give them their username and password.`); }) }, h('h3', null, 'Add someone'),
+          h('button', { 'aria-label': `Reset password for ${u.name}`, onclick: attempt(async () => { const next = prompt(`New password for ${u.name}, at least ${u.admin ? 12 : 8} characters:`); if (next == null) return; await asAdmin(() => api('PUT', `users/${u.id}`, { password: next })); say(`Password changed for ${u.name}.`); }) }, 'Reset password'),
+          h('button', { 'aria-label': `${u.admin ? 'Remove administrator from' : 'Make administrator:'} ${u.name}`, onclick: attempt(async () => { if (!u.admin && !confirm(`Make ${u.name} an administrator? They’ll be able to add, change and delete accounts, and download everyone’s data.`)) return; await asAdmin(() => api('PUT', `users/${u.id}`, { admin: !u.admin })); await people(); }) }, u.admin ? 'Remove admin' : 'Make admin'),
+          h('button', { className: 'danger', 'aria-label': `Delete ${u.name}`, onclick: attempt(async () => { if (!confirm(`Delete ${u.name}’s account and everything they’ve saved?`)) return; await asAdmin(() => api('DELETE', `users/${u.id}`)); await people(); say(`${u.name} deleted.`); }) }, 'Delete')]))),
+      h('form', { onsubmit: attempt(async e => { e.preventDefault(); const { user } = await asAdmin(() => api('POST', 'users', add)); await people(); say(`${user.name} added. Give them their username and password.`); }) }, h('h3', null, 'Add someone'),
         h('div', { className: 'fields wide' }, field('Name', add, 'name', { type: 'text', autocomplete: 'off', required: true }), field('Username', add, 'username', { type: 'text', autocomplete: 'off', autocapitalize: 'none', required: true }),
           field('Starting password', add, 'password', { type: 'text', autocomplete: 'off', required: true, hint: 'At least 8 characters. They can change it here later.' })),
         h('p', null), h('button', { className: 'primary' }, 'Add person'))),
   ];
+}
+
+/** Turning on two-step sign-in: password, then the key and a first code, then the recovery codes. */
+function twoStepPanel(me) {
+  const box = h('div'), pw = { password: '' }, f = { code: '' };
+  const first = () => box.replaceChildren(h('form', { onsubmit: attempt(async e => { e.preventDefault(); const key = await asAdmin(() => api('POST', 'twostep/start', pw)); pw.password = ''; second(key); }) },
+    h('div', { className: 'fields wide' }, field('Your password', pw, 'password', { type: 'password', autocomplete: 'current-password', required: true })), h('p'), h('button', { className: me.twoStep ? '' : 'primary' }, me.twoStep ? 'Set up again' : 'Set up two-step sign-in')));
+  const second = key => {
+    box.replaceChildren(h('ol', { className: 'setup-steps' },
+      h('li', null, 'Scan this with an authenticator app or password manager, such as Google Authenticator, 1Password or Apple Passwords.', h('img', { className: 'qr', src: key.qr, alt: 'QR code for your authenticator app', width: 200, height: 200 }),
+        h('p', null, h('a', { href: key.uri }, 'Open in an app on this device')), h('p', { className: 'muted' }, 'Or type in this key: ', h('code', null, key.secret.match(/.{4}/g).join(' ')))),
+      h('li', null, 'Enter the 6-digit code it shows.', h('form', { onsubmit: attempt(async e => { e.preventDefault(); third((await api('POST', 'twostep/confirm', f)).codes); }) }, codeField(f, null), h('p'), h('button', { className: 'primary' }, 'Turn on')))));
+    box.querySelector('form input').focus();
+  };
+  const third = codes => box.replaceChildren(h('h3', { tabIndex: -1 }, 'Save your recovery codes'), h('p', null, 'Each one works once in place of a code, if you lose your phone. Keep them somewhere safe. They won’t be shown again.'),
+    h('ul', { className: 'codes' }, codes.map(c => h('li', null, h('code', null, c)))), h('button', { className: 'primary', onclick: attempt(async () => { await load(); render(); say('Two-step sign-in is on.'); }) }, 'I’ve saved them'));
+  first();
+  return h('section', { className: 'panel' }, h('h2', null, 'Two-step sign-in'),
+    h('p', { className: me.twoStep ? 'muted' : 'warn' }, me.twoStep ? 'On. You need a code to sign in, and again to manage people or download the server backup if it’s been more than 15 minutes.' : 'Set this up to add or manage people, or to download the server backup. Then someone who learns your password still can’t get in.'),
+    me.twoStep ? h('details', null, h('summary', null, 'New phone, or need new recovery codes?'), h('p', null, 'This replaces your current key and recovery codes.'), box) : box);
+}
+
+// --- Feedback ---------------------------------------------------------------
+const feedbackDraft = { kind: 'problem', text: '' }; // kept while you look around the app
+const FEEDBACK = { problem: 'Something’s wrong', idea: 'An idea', other: 'Something else' };
+function feedbackView() {
+  return [h('div', { className: 'top' }, h('div', null, h('h1', null, 'Feedback'), h('p', { className: 'muted' }, 'Tell us what’s confusing, broken or missing. Small things help too.'))), later(async () => {
+    const list = h('div'), { on, repo } = await listFeedback(list), site = `https://github.com/${repo}/issues`;
+    const go = attempt(async e => {
+      e.preventDefault();
+      if (!on) { const title = feedbackDraft.text.trim().split('\n')[0].slice(0, 80); open(`${site}/new?${new URLSearchParams({ title, body: feedbackDraft.text })}`, '_blank', 'noopener'); return; }
+      const send = form.querySelector('.primary'); send.disabled = true;
+      try { const { posted } = await api('POST', 'feedback', feedbackDraft); feedbackDraft.text = ''; form.querySelector('textarea').value = ''; await listFeedback(list); say(posted ? 'Thank you. Your feedback was posted.' : 'Thank you. Your feedback is saved, and will be posted when GitHub can be reached.'); } finally { send.disabled = false; }
+    });
+    const form = h('form', { className: 'panel', onsubmit: go }, choices('What’s it about?', feedbackDraft, 'kind', Object.entries(FEEDBACK)), h('p'),
+      field('Your feedback', feedbackDraft, 'text', { type: 'textarea', rows: 6, required: true, minLength: 5, maxLength: on ? 5000 : 2000, placeholder: 'What were you doing, and what did you expect to happen?' }),
+      h('p', { className: 'muted' }, on ? ['This is posted publicly on ', h('a', { href: site, target: '_blank', rel: 'noopener' }, 'GitHub'), ', where anyone can read it. Your name isn’t included, but this server’s administrators can see who sent it. Please leave out anything private.'] : 'This opens GitHub in a new tab to finish posting. You need a GitHub account, and anyone can read what you post.'),
+      h('button', { className: 'primary' }, on ? 'Send feedback' : 'Continue on GitHub'));
+    return [form, list];
+  })];
+}
+async function listFeedback(list) {
+  const data = await api('GET', 'feedback'), { items, error } = data;
+  list.replaceChildren(...[error && h('p', { className: 'warn' }, `Some feedback is waiting to be posted. ${error}`), items.length > 0 && h('section', null, h('h2', null, state.user.admin ? 'Sent from this server' : 'What you’ve sent'), h('ul', { className: 'list' }, items.map(x => h('li', null, h('div', null, h('p', { className: 'starter-notes' }, x.text),
+    h('div', { className: 'muted' }, [FEEDBACK[x.kind], x.by, new Date(x.created).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })].filter(Boolean).join(' · '))), x.url ? h('a', { href: x.url, target: '_blank', rel: 'noopener' }, `Issue #${x.number}`) : h('span', { className: 'muted' }, x.number ? `Issue #${x.number}` : 'Waiting to post')))))].filter(Boolean));
+  return data;
 }
 
 function backupView() {
@@ -1505,7 +1568,7 @@ function backupView() {
       h('p', { className: 'muted' }, `Folder: ${s.folder}. Backups run only when something has changed, and the 30 newest are kept. The README explains how to use iCloud Drive or email.`),
       h('div', { className: 'row' },
         h('button', { className: 'primary', onclick: attempt(async e => { e.target.disabled = true; say('Backing up…', true); try { state.backup = await api('POST', 'backup/run'); } finally { e.target.disabled = false; } render(); say(state.backup.folderError || state.backup.emailError ? 'The backup had a problem. See the details above.' : 'Backup finished.'); }) }, 'Back up now'),
-        h('a', { className: 'button', href: 'api/backup/full', download: '' }, 'Download server backup'))),
+        h('button', { onclick: attempt(async () => { await asAdmin(() => api('POST', 'twostep/check', {})); location.href = 'api/backup/full'; }) }, 'Download server backup'))),
     h('section', { className: 'panel' }, h('h2', null, 'Your data'), h('p', null, 'Download your own recipes, bakes, starters, flours and photos. You can restore the file below, here or on another server.'),
       h('a', { className: 'button', href: 'api/backup', download: '' }, 'Download zip')),
     h('section', { className: 'panel' }, h('h2', null, 'Restore from a zip'), h('p', null, 'This replaces all of your recipes, bakes, starters, flours and photos. Nobody else’s data changes. Use a zip from Your data above; the server saves a copy of what’s here now first.'),
@@ -1527,7 +1590,7 @@ function backupView() {
 function render() {
   const [, page = '', id, extra] = location.hash.split('/');
   refreshMenus = deselect = () => {};
-  const views = { '': calculatorView, recipes: recipesView, bakes: () => id ? bakeView(id) : bakesView(), starters: () => extra === 'calendar' ? feedingCalendarView(id) : id ? starterView(id) : startersView(), flours: () => id ? flourView(id, decodeURIComponent(extra ?? '')) : floursView(), community: () => id ? sharedView(id, extra) : communityView(), insights: insightsView, backup: backupView, account: accountView };
+  const views = { '': calculatorView, recipes: recipesView, bakes: () => id ? bakeView(id) : bakesView(), starters: () => extra === 'calendar' ? feedingCalendarView(id) : id ? starterView(id) : startersView(), flours: () => id ? flourView(id, decodeURIComponent(extra ?? '')) : floursView(), community: () => id ? sharedView(id, extra) : communityView(), insights: insightsView, feedback: feedbackView, backup: backupView, account: accountView };
   main.replaceChildren(...(views[page] ?? calculatorView)().filter(Boolean));
   for (const a of document.querySelectorAll('nav a')) { if (a.hash.split('/')[1] === page) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); }
 }
@@ -1549,7 +1612,7 @@ addEventListener('visibilitychange', async () => {
   const now = visit;
   try { await flushSettings(); await load(); } catch { return; }
   if (now !== visit) return;
-  if (page && !id && !['backup', 'account'].includes(page)) render(); else if (!main.contains(document.activeElement) || document.activeElement === main) refreshMenus();
+  if (page && !id && !['backup', 'account', 'feedback'].includes(page)) render(); else if (!main.contains(document.activeElement) || document.activeElement === main) refreshMenus();
 });
 
 api('GET', 'session').then(({ user }) => user ? load().then(render) : signInView()).catch(e => main.replaceChildren(h('h1', null, 'Couldn’t load your data'), h('p', null, e.message), h('button', { onclick: () => location.reload() }, 'Try again')));
